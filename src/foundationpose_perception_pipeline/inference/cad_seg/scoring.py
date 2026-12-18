@@ -21,11 +21,12 @@ import numpy as np
 from foundationpose_perception_pipeline.inference.cad_seg.amg import SceneProposals
 from foundationpose_perception_pipeline.inference.cad_seg.templates import (
     CadTemplateBank,
+    compute_mask_shape_stats,
     crop_and_normalize_masked_rgb,
     l2_normalize,
 )
 
-# Multi-cue score weights: iou_prior^ALPHA * (W_SEM * S_sem + W_APP * S_app + W_GEO * S_geo).
+# Multi-cue score weights: iou_prior^ALPHA * shape_gate * (W_SEM * S_sem + W_APP * S_app + W_GEO * S_geo).
 SCORE_IOU_ALPHA: float = 0.25
 SCORE_WEIGHT_SEM: float = 0.425
 SCORE_WEIGHT_APP: float = 0.425
@@ -40,6 +41,13 @@ _DEPTH_MAD_FLOOR_M: float = 0.05
 # 5th-to-95th percentile covers 90% of a uniform linear span; dividing corrects the bias.
 _PERCENTILE_SPAN_FACTOR: float = 0.90
 _GEO_LOG_SIGMA: float = 0.50
+_SHAPE_AR_SIGMA: float = 0.55
+_SHAPE_FILL_SIGMA: float = 0.65
+_SHAPE_BORDER_RELAX_FACTOR: float = 2.0
+_VIS_AREA_RATIO_FLOOR: float = 0.25
+_VIS_AREA_EXPONENT: float = 0.20
+_TRIMMED_PATCH_MIN_COUNT: int = 8
+_TRIMMED_PATCH_KEEP_FRAC: float = 0.70
 
 
 def _compute_3d_pca_extents(
@@ -128,6 +136,125 @@ def _geometric_consistency_score(
     return float(np.clip(math.exp(-best_err / _GEO_LOG_SIGMA), 0.0, 1.0))
 
 
+def _view_coupled_geometric_consistency_score(
+    obs_extents: np.ndarray,
+    view_proj_extents: np.ndarray,
+) -> float:
+    """Score consistency of observed 2.5D extents against matched views' camera-XY projections."""
+    obs_mid = float(obs_extents[1])
+    obs_max = float(obs_extents[2])
+    best_err: float | None = None
+    for row in view_proj_extents:
+        a = float(row[0])
+        b = float(row[1])
+        if a > b:
+            a, b = b, a
+        if b <= 1e-6:
+            continue
+        if a > 1e-6 and obs_mid > 1e-6:
+            err = 0.5 * (
+                abs(math.log(obs_mid / a)) + abs(math.log(max(obs_max, 1e-6) / b))
+            )
+        else:
+            err = abs(math.log(max(obs_max, 1e-6) / b))
+        if best_err is None or err < best_err:
+            best_err = err
+
+    if best_err is None:
+        return 0.5
+    return float(np.clip(math.exp(-best_err / _GEO_LOG_SIGMA), 0.0, 1.0))
+
+
+def _prefilter_by_3d_extent_with_obs(
+    masks: np.ndarray,
+    *,
+    depth_m: np.ndarray | None,
+    camera_matrix: np.ndarray | None,
+    cad_extents_m: np.ndarray,
+    cad_diameter_m: float,
+    min_scale: float = 0.35,
+    max_scale: float = 1.65,
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray | None]]:
+    """Run 3D extent pre-filtering and also return per-survivor observed 3D PCA extents."""
+    masks_arr = np.asarray(masks, dtype=bool)
+    num_masks = masks_arr.shape[0]
+    if num_masks == 0:
+        return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.float32), []
+
+    cad_ext = np.sort(np.asarray(cad_extents_m, dtype=np.float64).reshape(3))
+    cad_max = float(cad_ext[2])
+    cad_mid = float(cad_ext[1]) if cad_ext[1] > 1e-6 else cad_max
+    cad_diam = float(cad_diameter_m)
+
+    if depth_m is None or camera_matrix is None or cad_max <= 1e-6 or cad_diam <= 1e-6:
+        return (
+            np.arange(num_masks, dtype=np.int64),
+            np.full((num_masks,), 0.5, dtype=np.float32),
+            [None] * num_masks,
+        )
+
+    depth_arr = np.asarray(depth_m, dtype=np.float32)
+    k_mat = np.asarray(camera_matrix, dtype=np.float64)
+    if depth_arr.ndim != 2 or k_mat.shape != (3, 3):
+        return (
+            np.arange(num_masks, dtype=np.int64),
+            np.full((num_masks,), 0.5, dtype=np.float32),
+            [None] * num_masks,
+        )
+
+    dh, dw = depth_arr.shape
+    mh, mw = masks_arr.shape[1], masks_arr.shape[2]
+    needs_resize = (mh, mw) != (dh, dw)
+
+    keep_indices: list[int] = []
+    geo_scores: list[float] = []
+    obs_extents: list[np.ndarray | None] = []
+
+    for idx in range(num_masks):
+        mask_i = masks_arr[idx]
+        if needs_resize:
+            mask_d = cv2.resize(mask_i.astype(np.uint8), (dw, dh), interpolation=cv2.INTER_NEAREST) > 0
+        else:
+            mask_d = mask_i
+
+        ys, xs = np.nonzero(mask_d)
+        if ys.size < _MIN_DEPTH_POINTS:
+            keep_indices.append(idx)
+            geo_scores.append(0.5)
+            obs_extents.append(None)
+            continue
+        z_vals = depth_arr[ys, xs]
+        valid = np.isfinite(z_vals) & (z_vals > 0.0)
+        ys = ys[valid]
+        xs = xs[valid]
+        z_vals = z_vals[valid]
+
+        obs_ext = _compute_3d_pca_extents(ys, xs, z_vals, k_mat)
+        if obs_ext is None:
+            keep_indices.append(idx)
+            geo_scores.append(0.5)
+            obs_extents.append(None)
+            continue
+
+        obs_max = float(obs_ext[2])
+        obs_diag = float(np.linalg.norm(obs_ext))
+
+        if obs_max < min_scale * cad_mid:
+            continue
+        if obs_max > max_scale * cad_max or obs_diag > max_scale * cad_diam:
+            continue
+
+        keep_indices.append(idx)
+        geo_scores.append(_geometric_consistency_score(obs_ext, cad_ext))
+        obs_extents.append(obs_ext)
+
+    return (
+        np.asarray(keep_indices, dtype=np.int64),
+        np.asarray(geo_scores, dtype=np.float32),
+        obs_extents,
+    )
+
+
 def prefilter_by_3d_extent(
     masks: np.ndarray,
     *,
@@ -160,76 +287,16 @@ def prefilter_by_3d_extent(
     Returns:
         Tuple ``(keep_indices [K] int64, geo_scores [K] float32)``.
     """
-    masks_arr = np.asarray(masks, dtype=bool)
-    num_masks = masks_arr.shape[0]
-    if num_masks == 0:
-        return np.zeros((0,), dtype=np.int64), np.zeros((0,), dtype=np.float32)
-
-    cad_ext = np.sort(np.asarray(cad_extents_m, dtype=np.float64).reshape(3))
-    cad_max = float(cad_ext[2])
-    cad_mid = float(cad_ext[1]) if cad_ext[1] > 1e-6 else cad_max
-    cad_diam = float(cad_diameter_m)
-
-    if depth_m is None or camera_matrix is None or cad_max <= 1e-6 or cad_diam <= 1e-6:
-        return (
-            np.arange(num_masks, dtype=np.int64),
-            np.full((num_masks,), 0.5, dtype=np.float32),
-        )
-
-    depth_arr = np.asarray(depth_m, dtype=np.float32)
-    k_mat = np.asarray(camera_matrix, dtype=np.float64)
-    if depth_arr.ndim != 2 or k_mat.shape != (3, 3):
-        return (
-            np.arange(num_masks, dtype=np.int64),
-            np.full((num_masks,), 0.5, dtype=np.float32),
-        )
-
-    dh, dw = depth_arr.shape
-    mh, mw = masks_arr.shape[1], masks_arr.shape[2]
-    needs_resize = (mh, mw) != (dh, dw)
-
-    keep_indices: list[int] = []
-    geo_scores: list[float] = []
-
-    for idx in range(num_masks):
-        mask_i = masks_arr[idx]
-        if needs_resize:
-            mask_d = cv2.resize(mask_i.astype(np.uint8), (dw, dh), interpolation=cv2.INTER_NEAREST) > 0
-        else:
-            mask_d = mask_i
-
-        ys, xs = np.nonzero(mask_d)
-        if ys.size < _MIN_DEPTH_POINTS:
-            keep_indices.append(idx)
-            geo_scores.append(0.5)
-            continue
-        z_vals = depth_arr[ys, xs]
-        valid = np.isfinite(z_vals) & (z_vals > 0.0)
-        ys = ys[valid]
-        xs = xs[valid]
-        z_vals = z_vals[valid]
-
-        obs_ext = _compute_3d_pca_extents(ys, xs, z_vals, k_mat)
-        if obs_ext is None:
-            keep_indices.append(idx)
-            geo_scores.append(0.5)
-            continue
-
-        obs_max = float(obs_ext[2])
-        obs_diag = float(np.linalg.norm(obs_ext))
-
-        if obs_max < min_scale * cad_mid:
-            continue
-        if obs_max > max_scale * cad_max or obs_diag > max_scale * cad_diam:
-            continue
-
-        keep_indices.append(idx)
-        geo_scores.append(_geometric_consistency_score(obs_ext, cad_ext))
-
-    return (
-        np.asarray(keep_indices, dtype=np.int64),
-        np.asarray(geo_scores, dtype=np.float32),
+    keep_indices, geo_scores, _ = _prefilter_by_3d_extent_with_obs(
+        masks,
+        depth_m=depth_m,
+        camera_matrix=camera_matrix,
+        cad_extents_m=cad_extents_m,
+        cad_diameter_m=cad_diameter_m,
+        min_scale=min_scale,
+        max_scale=max_scale,
     )
+    return keep_indices, geo_scores
 
 
 def prepare_masked_crops(
@@ -277,14 +344,79 @@ def prepare_masked_crops(
     return crops, patch_fg_masks
 
 
+def _trimmed_top_mean(vals: np.ndarray) -> float:
+    """Compute the top-70% trimmed mean when ``N >= 8`` (else full mean) for occlusion tolerance."""
+    count = int(vals.size)
+    if count == 0:
+        return 0.0
+    if count < _TRIMMED_PATCH_MIN_COUNT:
+        return float(vals.mean())
+    keep_n = max(1, math.ceil(_TRIMMED_PATCH_KEEP_FRAC * count))
+    if keep_n >= count:
+        return float(vals.mean())
+    drop_n = count - keep_n
+    return float(np.partition(vals, drop_n)[drop_n:].mean())
+
+
+def _compute_template_visibility_factors(
+    template_areas: np.ndarray | None,
+    num_views: int,
+) -> np.ndarray:
+    """Compute gentle visibility damping ``clip(area / max_area, 0.25, 1.0) ** 0.20`` per view."""
+    if template_areas is None or template_areas.shape != (num_views,) or num_views == 0:
+        return np.ones((num_views,), dtype=np.float32)
+    areas = np.asarray(template_areas, dtype=np.float32)
+    max_area = float(areas.max())
+    if max_area <= 1e-6:
+        return np.ones((num_views,), dtype=np.float32)
+    ratio = np.clip(areas / max_area, _VIS_AREA_RATIO_FLOOR, 1.0)
+    return np.power(ratio, _VIS_AREA_EXPONENT).astype(np.float32)
+
+
+def _compute_2d_shape_consistency(
+    prop_ar: np.ndarray,
+    prop_fill: np.ndarray,
+    border_clipped: np.ndarray,
+    tmpl_ar: np.ndarray,
+    tmpl_fill: np.ndarray,
+) -> np.ndarray:
+    """Compute smooth log-ratio Gaussian 2D shape consistency ``(K, B)`` in ``[0, 1]``."""
+    sigma_ar = np.where(
+        border_clipped,
+        _SHAPE_AR_SIGMA * _SHAPE_BORDER_RELAX_FACTOR,
+        _SHAPE_AR_SIGMA,
+    ).astype(np.float32)[:, None]
+    sigma_fill = np.where(
+        border_clipped,
+        _SHAPE_FILL_SIGMA * _SHAPE_BORDER_RELAX_FACTOR,
+        _SHAPE_FILL_SIGMA,
+    ).astype(np.float32)[:, None]
+
+    log_ar_err = np.log(np.maximum(prop_ar[:, None], 1e-4) / np.maximum(tmpl_ar, 1e-4))
+    log_fill_err = np.log(np.maximum(prop_fill[:, None], 1e-4) / np.maximum(tmpl_fill, 1e-4))
+    ar_sim = np.exp(-0.5 * (log_ar_err / sigma_ar) ** 2)
+    fill_sim = np.exp(-0.5 * (log_fill_err / sigma_fill) ** 2)
+    shape_sim = np.sqrt(ar_sim * fill_sim).astype(np.float32)
+
+    valid_pair = (
+        (prop_ar[:, None] > 0.0)
+        & (prop_fill[:, None] > 0.0)
+        & (tmpl_ar > 0.0)
+        & (tmpl_fill > 0.0)
+    )
+    return np.where(valid_pair, np.clip(shape_sim, 0.0, 1.0), 0.5).astype(np.float32)
+
+
 def _compute_appearance_scores(
     prop_patches: np.ndarray,
     prop_fg_masks: np.ndarray,
     tmpl_patches: np.ndarray,
     tmpl_fg_masks: np.ndarray,
     top_view_indices: np.ndarray,
+    *,
+    vis_factors: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute bidirectional foreground patch cosine similarity over top-m template views."""
+    """Compute occlusion-tolerant trimmed bidirectional foreground patch similarity over top-m views."""
     num_props = prop_patches.shape[0]
     s_app = np.zeros((num_props,), dtype=np.float32)
 
@@ -301,9 +433,11 @@ def _compute_appearance_scores(
                 continue
             t_feats = tmpl_patches[view_idx, t_fg]  # (Nt, D)
             sim_mat = p_feats @ t_feats.T  # (Np, Nt)
-            p2t = float(sim_mat.max(axis=1).mean())
-            t2p = float(sim_mat.max(axis=0).mean())
+            p2t = _trimmed_top_mean(sim_mat.max(axis=1))
+            t2p = _trimmed_top_mean(sim_mat.max(axis=0))
             view_sim = 0.5 * (p2t + t2p)
+            if vis_factors is not None:
+                view_sim *= float(vis_factors[view_idx])
             if view_sim > best_view_sim:
                 best_view_sim = view_sim
 
@@ -369,7 +503,7 @@ def score_proposals_for_cad(
     if num_total == 0 or top_k <= 0 or template_bank.cls_tokens.shape[0] == 0:
         return empty_result
 
-    keep_indices, geo_scores = prefilter_by_3d_extent(
+    keep_indices, geo_scores, obs_extents = _prefilter_by_3d_extent_with_obs(
         proposals.masks,
         depth_m=depth_m,
         camera_matrix=camera_matrix,
@@ -427,31 +561,117 @@ def score_proposals_for_cad(
 
     tmpl_cls = l2_normalize(template_bank.cls_tokens, axis=-1)
     tmpl_patches = l2_normalize(template_bank.patch_tokens, axis=-1)
-    num_views = tmpl_cls.shape[0]
-    top_m = min(TOP_TEMPLATE_VIEWS, num_views)
+    num_kept = int(keep_indices.size)
+    num_views = int(tmpl_cls.shape[0])
 
-    # Semantic cue: mean of top-m CLS cosine similarities.
+    # Semantic CLS similarity against every rendered template view.
     cls_sim = prop_cls @ tmpl_cls.T  # (K, V)
-    top_view_indices = np.argsort(-cls_sim, axis=1)[:, :top_m]
-    row_arange = np.arange(cls_sim.shape[0])[:, None]
-    s_sem = np.clip(cls_sim[row_arange, top_view_indices].mean(axis=1), 0.0, 1.0).astype(np.float32)
+    row_arange = np.arange(num_kept)[:, None]
 
-    # Appearance cue: dense bidirectional foreground patch matching against top-m views.
+    # Per-base-viewpoint roll max-pooling: collapse in-plane roll copies of the same 3D viewpoint
+    # before selecting top-m distinct viewpoints so 1 spurious rolled view cannot fill top-m slots.
+    num_rolls = max(1, int(getattr(template_bank, "num_inplane_rotations", 1)))
+    if num_rolls > 1 and num_views % num_rolls == 0:
+        num_base_views = num_views // num_rolls
+        cls_sim_3d = cls_sim.reshape(num_kept, num_rolls, num_base_views)
+        best_roll = np.argmax(cls_sim_3d, axis=1)  # (K, B)
+        base_arange = np.arange(num_base_views, dtype=np.int64)[None, :]
+        base_cls_sim = cls_sim_3d[row_arange, best_roll, base_arange]  # (K, B)
+        best_view_idx_per_base = best_roll * num_base_views + base_arange  # (K, B)
+    else:
+        num_base_views = num_views
+        base_cls_sim = cls_sim
+        best_view_idx_per_base = np.broadcast_to(
+            np.arange(num_base_views, dtype=np.int64)[None, :],
+            (num_kept, num_base_views),
+        )
+
+    top_m = min(TOP_TEMPLATE_VIEWS, num_base_views)
+    vis_factors = _compute_template_visibility_factors(template_bank.template_areas, num_views)
+    base_vis_factor = vis_factors[best_view_idx_per_base]  # (K, B)
+
+    # View-coupled 2D shape consistency (active in both RGB-only and RGB-D).
+    tmpl_ar_all = template_bank.template_aspect_ratios
+    tmpl_fill_all = template_bank.template_fill_ratios
+    has_shape_2d = (
+        tmpl_ar_all is not None
+        and tmpl_fill_all is not None
+        and tmpl_ar_all.shape == (num_views,)
+        and tmpl_fill_all.shape == (num_views,)
+    )
+    if has_shape_2d:
+        assert tmpl_ar_all is not None and tmpl_fill_all is not None
+        prop_ar = np.empty((num_kept,), dtype=np.float32)
+        prop_fill = np.empty((num_kept,), dtype=np.float32)
+        border_clipped = np.empty((num_kept,), dtype=bool)
+        for local_i, prop_idx in enumerate(keep_indices.tolist()):
+            ar_i, fill_i, clipped_i = compute_mask_shape_stats(
+                proposals.masks[prop_idx],
+                proposals.boxes_xyxy[prop_idx],
+            )
+            prop_ar[local_i] = ar_i
+            prop_fill[local_i] = fill_i
+            border_clipped[local_i] = clipped_i
+        base_shape_2d = _compute_2d_shape_consistency(
+            prop_ar,
+            prop_fill,
+            border_clipped,
+            tmpl_ar_all[best_view_idx_per_base],
+            tmpl_fill_all[best_view_idx_per_base],
+        )
+    else:
+        base_shape_2d = np.ones((num_kept, num_base_views), dtype=np.float32)
+
+    base_view_rank_score = (
+        np.clip(base_cls_sim, 0.0, 1.0) * (0.75 + 0.25 * base_shape_2d) * base_vis_factor
+    )
+    top_base_indices = np.argsort(-base_view_rank_score, axis=1, kind="mergesort")[:, :top_m]
+    top_view_indices = best_view_idx_per_base[row_arange, top_base_indices]  # (K, top_m)
+
+    # Semantic cue: mean visibility-damped CLS cosine similarity over top-m distinct base views.
+    top_cls = np.clip(base_cls_sim[row_arange, top_base_indices], 0.0, 1.0)
+    top_vis = base_vis_factor[row_arange, top_base_indices]
+    s_sem = np.clip((top_cls * top_vis).mean(axis=1), 0.0, 1.0).astype(np.float32)
+    s_shape_2d = np.clip(base_shape_2d[row_arange, top_base_indices].mean(axis=1), 0.0, 1.0).astype(
+        np.float32
+    )
+
+    # Appearance cue: occlusion-tolerant trimmed bidirectional foreground patch matching.
     s_app = _compute_appearance_scores(
         prop_patches,
         prop_fg_masks,
         tmpl_patches,
         template_bank.patch_fg_masks,
         top_view_indices,
+        vis_factors=vis_factors,
     )
+
+    # View-coupled 3D geometric consistency when depth observations and per-view projections exist.
+    proj_extents = template_bank.template_proj_extents_m
+    if proj_extents is not None and proj_extents.shape == (num_views, 2):
+        for local_i, obs_ext in enumerate(obs_extents):
+            if obs_ext is not None:
+                geo_scores[local_i] = _view_coupled_geometric_consistency_score(
+                    obs_ext,
+                    proj_extents[top_view_indices[local_i]],
+                )
+
+    has_3d_geo = np.array([ext is not None for ext in obs_extents], dtype=bool)
+    if has_shape_2d:
+        geo_or_shape = np.where(has_3d_geo, geo_scores, s_shape_2d)
+        shape_gate = np.where(has_3d_geo, 0.85 + 0.15 * s_shape_2d, 0.90 + 0.10 * s_shape_2d)
+    else:
+        geo_or_shape = geo_scores
+        shape_gate = np.ones((num_kept,), dtype=np.float32)
 
     iou_prior = np.clip(proposals.iou_scores[keep_indices], 0.0, 1.0).astype(np.float32)
     combined = (
         np.power(iou_prior, SCORE_IOU_ALPHA)
+        * shape_gate
         * (
             SCORE_WEIGHT_SEM * s_sem
             + SCORE_WEIGHT_APP * s_app
-            + SCORE_WEIGHT_GEO * geo_scores
+            + SCORE_WEIGHT_GEO * geo_or_shape
         )
     ).astype(np.float32)
 

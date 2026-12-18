@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 from foundationpose_perception_pipeline.inference.cad_seg.amg import (
+    DEFAULT_CONSENSUS_IOU_FLOOR,
+    DEFAULT_CONSENSUS_MIN_HITS,
     SceneProposals,
     generate_scene_proposals,
     sample_depth_filtered_grid,
@@ -18,6 +20,7 @@ from foundationpose_perception_pipeline.inference.cad_seg.scoring import (
     score_single_mask_for_cad,
 )
 from foundationpose_perception_pipeline.inference.cad_seg.templates import (
+    DEFAULT_NUM_INPLANE_ROTATIONS,
     CadTemplateBank,
     build_or_load_template_bank,
     compute_cad_sha256,
@@ -27,6 +30,9 @@ from foundationpose_perception_pipeline.inference.cad_seg.templates import (
 )
 
 __all__ = [
+    "DEFAULT_CONSENSUS_IOU_FLOOR",
+    "DEFAULT_CONSENSUS_MIN_HITS",
+    "DEFAULT_NUM_INPLANE_ROTATIONS",
     "DEFAULT_TOP_K",
     "CadTemplateBank",
     "SceneProposals",

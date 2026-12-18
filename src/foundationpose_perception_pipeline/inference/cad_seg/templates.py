@@ -34,11 +34,48 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 IMAGENET_MEAN_U8 = np.round(IMAGENET_MEAN * 255.0).astype(np.uint8)
 
 DEFAULT_CAD_GRAY_RGB = np.array([205.0, 205.0, 205.0], dtype=np.float32)
-MAX_RENDER_FACES: int = 5_000
+_GLTF_DEFAULT_BASE_RGB = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+MAX_RENDER_FACES: int = 15_000
 DECIMATION_TARGET_FACES: int = 3_000
 MAX_ENCODE_BATCH: int = 64
 CROP_MARGIN_SCALE: float = 1.10
-TEMPLATE_CACHE_VERSION: bytes = b"cad_template_bank_v1"
+DEFAULT_NUM_INPLANE_ROTATIONS: int = 4
+TEMPLATE_CACHE_VERSION: bytes = b"cad_template_bank_v3"
+
+_SUPPORTED_MESH_SUFFIXES: frozenset[str] = frozenset({".glb", ".gltf", ".obj", ".ply"})
+_DARK_ALBEDO_P90_LUMA_THRESH: float = 70.0
+_DARK_ALBEDO_P90_VAL_THRESH: float = 95.0
+_DARK_ALBEDO_LOW_CONTRAST_SPAN: float = 30.0
+_DARK_ALBEDO_LOW_CONTRAST_P90_LUMA: float = 90.0
+_DARK_ALBEDO_LOW_CONTRAST_P90_VAL: float = 110.0
+_DARK_ALBEDO_BRIGHT_FEATURE_P95_LUMA: float = 140.0
+_DARK_ALBEDO_BRIGHT_FEATURE_SPAN: float = 80.0
+_FLAT_PBR_BRIGHT_LUMA_THRESH: float = 180.0
+_FLAT_PBR_CHROMA_THRESH: float = 35.0
+_MIN_DARK_ALBEDO_RGB: float = 32.0
+_SHAPE_MASK_MAX_SIDE: int = 256
+# 7-point barycentric stencil (vertices, edge midpoints, centroid) for area-weighted texture stats.
+_BARY_STENCIL_7 = np.array(
+    [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.5, 0.0],
+        [0.5, 0.0, 0.5],
+        [0.0, 0.5, 0.5],
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+    ],
+    dtype=np.float32,
+)
+# 15-point barycentric stencil (order-4 lattice) for small textured face counts (e.g. quads/labels).
+_BARY_STENCIL_15 = np.array(
+    [
+        [i / 4.0, j / 4.0, (4 - i - j) / 4.0]
+        for i in range(5)
+        for j in range(5 - i)
+    ],
+    dtype=np.float32,
+)
 
 # Directional lighting in OpenCV camera coordinates (+X right, +Y down, +Z into scene).
 # Light directions point from the surface toward the light source.
@@ -56,7 +93,7 @@ _SAFE_KEY_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 @dataclass(frozen=True)
 class CadTemplateBank:
-    """Encoded multi-view DINOv2 template descriptors and 3D size metadata for one CAD model.
+    """Encoded multi-view DINOv2 template descriptors and 2D/3D view metadata for one CAD model.
 
     Attributes:
         cad_sha256: Deterministic SHA-256 hex digest of the CAD geometry and optional colors.
@@ -68,6 +105,15 @@ class CadTemplateBank:
         diameter_m: Maximum Euclidean diameter of the CAD mesh in meters.
         template_areas: Foreground silhouette area fraction in ``[0, 1]`` for each rendered view,
             shape ``(V,)``, float32.
+        template_aspect_ratios: Per-view tight oriented mask bbox aspect ratio
+            ``min(bw, bh) / max(bw, bh)`` in ``(0, 1]``, shape ``(V,)``, float32.
+        template_fill_ratios: Per-view mask fill ratio ``area / (bw * bh)`` in ``(0, 1]``,
+            shape ``(V,)``, float32.
+        template_proj_extents_m: Per-view ascending ``(min_span_m, max_span_m)`` of the full-res
+            mesh projected onto each template view's camera XY plane in meters, shape ``(V, 2)``,
+            float32.
+        num_inplane_rotations: Number of uniform in-plane roll blocks grouping ``V`` as
+            ``num_inplane_rotations * num_base_views``.
     """
 
     cad_sha256: str
@@ -77,6 +123,10 @@ class CadTemplateBank:
     extents_m: np.ndarray
     diameter_m: float
     template_areas: np.ndarray
+    template_aspect_ratios: np.ndarray | None = None
+    template_fill_ratios: np.ndarray | None = None
+    template_proj_extents_m: np.ndarray | None = None
+    num_inplane_rotations: int = 1
 
 
 def l2_normalize(array: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
@@ -375,6 +425,688 @@ def _compute_mesh_extents_and_diameter(vertices_m: np.ndarray) -> tuple[np.ndarr
     return extents, diameter_m
 
 
+def compute_mask_shape_stats(
+    mask: np.ndarray,
+    box_xyxy: np.ndarray | None = None,
+) -> tuple[float, float, bool]:
+    """Compute rotation-invariant 2D shape stats ``(aspect_ratio, fill_ratio, border_clipped)``.
+
+    Uses the minimum-area oriented bounding rectangle (``cv2.minAreaRect``) so arbitrary
+    in-plane rotations of elongated objects preserve their true aspect ratio and fill ratio
+    while matching the tight axis-aligned bounding box exactly for upright rectangles.
+    """
+    mask_bool = np.asarray(mask, dtype=bool)
+    if mask_bool.ndim != 2 or mask_bool.size == 0:
+        return 0.0, 0.0, False
+
+    height, width = mask_bool.shape
+    border_clipped = bool(
+        mask_bool[0, :].any()
+        or mask_bool[-1, :].any()
+        or mask_bool[:, 0].any()
+        or mask_bool[:, -1].any()
+    )
+
+    sub: np.ndarray | None = None
+    if box_xyxy is not None:
+        bx0 = max(0, min(width, math.floor(float(box_xyxy[0]))))
+        by0 = max(0, min(height, math.floor(float(box_xyxy[1]))))
+        bx1 = max(0, min(width, math.ceil(float(box_xyxy[2]))))
+        by1 = max(0, min(height, math.ceil(float(box_xyxy[3]))))
+        if bx1 > bx0 and by1 > by0:
+            sub = mask_bool[by0:by1, bx0:bx1]
+
+    if sub is None or not sub.any():
+        rows = np.flatnonzero(mask_bool.any(axis=1))
+        if rows.size == 0:
+            return 0.0, 0.0, border_clipped
+        cols = np.flatnonzero(mask_bool.any(axis=0))
+        sub = mask_bool[rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1]
+
+    sub_h, sub_w = sub.shape
+    max_side = max(sub_h, sub_w)
+    if max_side > _SHAPE_MASK_MAX_SIDE:
+        scale = float(_SHAPE_MASK_MAX_SIDE) / float(max_side)
+        new_h = max(1, round(sub_h * scale))
+        new_w = max(1, round(sub_w * scale))
+        resized = cv2.resize(
+            sub.astype(np.uint8) * 255,
+            (new_w, new_h),
+            interpolation=cv2.INTER_AREA,
+        )
+        sub_u8 = (resized >= 128).astype(np.uint8)
+        if not sub_u8.any():
+            sub_u8 = (resized > 0).astype(np.uint8)
+    else:
+        sub_u8 = sub.astype(np.uint8)
+
+    area = float(np.count_nonzero(sub_u8))
+    if area <= 0.0:
+        return 0.0, 0.0, border_clipped
+
+    contours, _ = cv2.findContours(sub_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        bw = float(sub_u8.shape[1])
+        bh = float(sub_u8.shape[0])
+    else:
+        pts = np.concatenate(contours, axis=0)
+        _, (rw, rh), _ = cv2.minAreaRect(pts)
+        bw = float(rw) + 1.0
+        bh = float(rh) + 1.0
+
+    aspect_ratio = float(np.clip(min(bw, bh) / max(bw, bh, 1.0), 1e-4, 1.0))
+    fill_ratio = float(np.clip(area / max(bw * bh, 1.0), 1e-4, 1.0))
+    return aspect_ratio, fill_ratio, border_clipped
+
+
+def _compute_view_projected_extents_m(
+    vertices_mm: np.ndarray,
+    *,
+    num_views: int,
+    num_inplane_rotations: int,
+) -> np.ndarray:
+    """Compute per-view ascending ``(min_span_m, max_span_m)`` in camera XY for full-res mesh."""
+    total_views = num_views * num_inplane_rotations
+    verts = np.asarray(vertices_mm, dtype=np.float32)
+    if verts.ndim != 2 or verts.shape[1] != 3 or verts.shape[0] <= 1:
+        return np.zeros((total_views, 2), dtype=np.float32)
+
+    centered_mm = (verts - 0.5 * (verts.min(axis=0) + verts.max(axis=0))).astype(np.float32)
+    viewpoints = _select_viewpoints(num_views)
+    base_extents = np.zeros((num_views, 2), dtype=np.float32)
+
+    for view_idx in range(num_views):
+        rot = _look_at_rotation(viewpoints[view_idx])
+        xy_mm = np.ascontiguousarray(centered_mm @ rot[:2].T, dtype=np.float32)
+        if xy_mm.shape[0] == 2:
+            span_m = float(np.linalg.norm(xy_mm[1] - xy_mm[0])) * 1e-3
+            base_extents[view_idx] = (0.0, span_m)
+        else:
+            _, (rw, rh), _ = cv2.minAreaRect(xy_mm)
+            s_min = float(min(rw, rh)) * 1e-3
+            s_max = float(max(rw, rh)) * 1e-3
+            base_extents[view_idx] = (s_min, s_max)
+
+    if num_inplane_rotations == 1:
+        return base_extents
+    return np.ascontiguousarray(np.tile(base_extents, (num_inplane_rotations, 1)), dtype=np.float32)
+
+
+def _normalize_single_rgb(color: object) -> np.ndarray | None:
+    """Normalize an RGB or RGBA color sequence to float32 ``(3,)`` in ``[0, 255]``."""
+    if color is None:
+        return None
+    arr = np.asarray(color)
+    if arr.ndim != 1 or arr.shape[0] < 3:
+        return None
+    rgb = arr[:3].astype(np.float32, copy=False)
+    if not np.all(np.isfinite(rgb)):
+        return None
+    if arr.dtype != np.uint8 and float(arr.max()) <= 1.0:
+        rgb = rgb * 255.0
+    return np.clip(rgb, 0.0, 255.0).astype(np.float32, copy=False)
+
+
+def _texture_image_to_rgb_uint8(tex_img: object) -> np.ndarray | None:
+    """Convert a PIL image or ndarray texture into a contiguous ``(H, W, 3)`` uint8 RGB array."""
+    if tex_img is None:
+        return None
+    if hasattr(tex_img, "convert"):
+        rgb = np.asarray(tex_img.convert("RGB"), dtype=np.uint8)
+        if rgb.ndim == 3 and rgb.shape[2] == 3 and rgb.shape[0] > 0 and rgb.shape[1] > 0:
+            return np.ascontiguousarray(rgb)
+        return None
+    arr = np.asarray(tex_img)
+    if arr.ndim == 2 and arr.shape[0] > 0 and arr.shape[1] > 0:
+        arr = np.repeat(arr[:, :, None], 3, axis=2)
+    if arr.ndim != 3 or arr.shape[2] < 3 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return None
+    return np.ascontiguousarray(ensure_rgb_uint8(arr[:, :, :3]))
+
+
+@dataclass(frozen=True)
+class _RenderSubmesh:
+    """One mesh primitive with geometry and optional UV texture or per-element colors."""
+
+    vertices: np.ndarray  # (N, 3) float32
+    faces: np.ndarray  # (F, 3) int32
+    uv: np.ndarray | None = None  # (N, 2) float32 in glTF convention
+    texture_rgb: np.ndarray | None = None  # (Ht, Wt, 3) uint8
+    vertex_colors: np.ndarray | None = None  # (N, 3) float32 in [0, 255]
+    face_colors: np.ndarray | None = None  # (F, 3) float32 in [0, 255]
+    base_rgb: np.ndarray | None = None  # (3,) float32 in [0, 255]
+
+
+def _load_submeshes_from_path(
+    mesh_path: Path | str,
+    target_vertices_mm: np.ndarray,
+) -> list[_RenderSubmesh] | None:
+    """Load per-submesh geometry, UVs, textures, and materials via lazy ``trimesh`` import.
+
+    Returns ``None`` if the file does not exist, has an unsupported suffix, ``trimesh`` is
+    unavailable, or loading fails, allowing callers to fall back cleanly to raw geometry arrays.
+    """
+    path = Path(mesh_path)
+    if not path.is_file() or path.suffix.lower() not in _SUPPORTED_MESH_SUFFIXES:
+        return None
+
+    try:
+        import trimesh
+    except ImportError:
+        logger.debug("trimesh not installed; skipping textured CAD loading for %s", path)
+        return None
+
+    try:
+        loaded = trimesh.load(str(path), force="scene")
+    except Exception as exc:  # noqa: BLE001 -- trimesh raises varied parser errors across formats
+        logger.warning("Failed to load CAD appearance from %s (falling back to geometry): %s", path, exc)
+        return None
+
+    geom_entries: list[tuple[object, np.ndarray]] = []
+    if hasattr(loaded, "graph") and hasattr(loaded, "geometry"):
+        for node_name in loaded.graph.nodes_geometry:
+            xform, geom_name = loaded.graph[node_name]
+            geom_entries.append((loaded.geometry[geom_name], np.asarray(xform, dtype=np.float64)))
+    elif hasattr(loaded, "vertices") and hasattr(loaded, "faces"):
+        geom_entries.append((loaded, np.eye(4, dtype=np.float64)))
+    else:
+        return None
+
+    raw_submeshes: list[_RenderSubmesh] = []
+    for geom, xform in geom_entries:
+        verts_raw = np.asarray(getattr(geom, "vertices", ()), dtype=np.float64)
+        faces_raw = np.asarray(getattr(geom, "faces", ()), dtype=np.int32)
+        if (
+            verts_raw.ndim != 2
+            or verts_raw.shape[1] != 3
+            or verts_raw.shape[0] == 0
+            or faces_raw.ndim != 2
+            or faces_raw.shape[1] != 3
+            or faces_raw.shape[0] == 0
+        ):
+            continue
+
+        verts_t = verts_raw @ xform[:3, :3].T + xform[:3, 3]
+        faces_t = faces_raw.copy()
+        if float(np.linalg.det(xform[:3, :3])) < 0.0:
+            faces_t = faces_t[:, [0, 2, 1]].copy()
+
+        vis = getattr(geom, "visual", None)
+        mat = getattr(vis, "material", None)
+        vis_kind = getattr(vis, "kind", None)
+        vis_defined = bool(getattr(vis, "defined", True))
+        is_gltf = path.suffix.lower() in {".glb", ".gltf"}
+        has_pbr_bcf_attr = mat is not None and hasattr(mat, "baseColorFactor")
+
+        raw_bcf = getattr(mat, "baseColorFactor", None) if mat is not None else None
+        bcf_rgb = _normalize_single_rgb(raw_bcf)
+        if bcf_rgb is None and mat is not None:
+            bcf_rgb = _normalize_single_rgb(getattr(mat, "diffuse", None))
+
+        tex_img = getattr(mat, "baseColorTexture", None) if mat is not None else None
+        if tex_img is None and mat is not None:
+            tex_img = getattr(mat, "image", None)
+        tex_rgb = _texture_image_to_rgb_uint8(tex_img)
+
+        uv_raw = getattr(vis, "uv", None)
+        uv_arr: np.ndarray | None = None
+        if uv_raw is not None:
+            uv_cand = np.asarray(uv_raw, dtype=np.float32)
+            if (
+                uv_cand.ndim == 2
+                and uv_cand.shape == (verts_t.shape[0], 2)
+                and bool(np.all(np.isfinite(uv_cand)))
+            ):
+                uv_arr = np.ascontiguousarray(uv_cand)
+
+        if tex_rgb is not None and uv_arr is not None:
+            if bcf_rgb is not None and not np.allclose(bcf_rgb, 255.0, atol=1.0):
+                tex_rgb = np.clip(
+                    np.rint(tex_rgb.astype(np.float32) * (bcf_rgb / 255.0)),
+                    0.0,
+                    255.0,
+                ).astype(np.uint8)
+            raw_submeshes.append(
+                _RenderSubmesh(
+                    vertices=verts_t.astype(np.float32),
+                    faces=faces_t,
+                    uv=uv_arr,
+                    texture_rgb=tex_rgb,
+                )
+            )
+            continue
+
+        if bcf_rgb is not None:
+            raw_submeshes.append(
+                _RenderSubmesh(
+                    vertices=verts_t.astype(np.float32),
+                    faces=faces_t,
+                    base_rgb=bcf_rgb,
+                )
+            )
+            continue
+
+        vc_raw = getattr(vis, "vertex_colors", None) if (vis_defined and vis_kind == "vertex") else None
+        if vc_raw is not None:
+            try:
+                vc_norm = _normalize_vertex_colors(vc_raw, verts_t.shape[0])
+            except ValueError:
+                vc_norm = None
+            if vc_norm is not None:
+                raw_submeshes.append(
+                    _RenderSubmesh(
+                        vertices=verts_t.astype(np.float32),
+                        faces=faces_t,
+                        vertex_colors=vc_norm,
+                    )
+                )
+                continue
+
+        fc_raw = getattr(vis, "face_colors", None) if (vis_defined and vis_kind == "face") else None
+        if fc_raw is not None:
+            try:
+                fc_norm = _normalize_vertex_colors(fc_raw, faces_t.shape[0])
+            except ValueError:
+                fc_norm = None
+            if fc_norm is not None:
+                raw_submeshes.append(
+                    _RenderSubmesh(
+                        vertices=verts_t.astype(np.float32),
+                        faces=faces_t,
+                        face_colors=fc_norm,
+                    )
+                )
+                continue
+
+        # Per glTF 2.0 spec, omitted baseColorFactor with no baseColorTexture defaults to white
+        # [255, 255, 255]; never fall back to trimesh's PBRMaterial.main_color=[102, 102, 102].
+        if mat is not None and (has_pbr_bcf_attr or is_gltf) and raw_bcf is None and tex_img is None:
+            fallback_rgb = _GLTF_DEFAULT_BASE_RGB.copy()
+        else:
+            fallback_rgb = DEFAULT_CAD_GRAY_RGB.copy()
+
+        raw_submeshes.append(
+            _RenderSubmesh(
+                vertices=verts_t.astype(np.float32),
+                faces=faces_t,
+                base_rgb=fallback_rgb,
+            )
+        )
+
+    if not raw_submeshes:
+        return None
+
+    # Normalize units consistently with caller-provided vertices_mm and center at bbox midpoint.
+    all_v = np.concatenate([sub.vertices.astype(np.float64) for sub in raw_submeshes], axis=0)
+    vmin = all_v.min(axis=0)
+    vmax = all_v.max(axis=0)
+    loaded_center = 0.5 * (vmin + vmax)
+    loaded_span = float(np.linalg.norm(vmax - vmin))
+    target_v = np.asarray(target_vertices_mm, dtype=np.float64)
+    target_span = float(np.linalg.norm(target_v.max(axis=0) - target_v.min(axis=0)))
+    unit_scale = (target_span / loaded_span) if (loaded_span > 1e-12 and target_span > 1e-12) else 1.0
+
+    normalized: list[_RenderSubmesh] = []
+    for sub in raw_submeshes:
+        centered = ((sub.vertices.astype(np.float64) - loaded_center) * unit_scale).astype(np.float32)
+        normalized.append(
+            _RenderSubmesh(
+                vertices=centered,
+                faces=sub.faces,
+                uv=sub.uv,
+                texture_rgb=sub.texture_rgb,
+                vertex_colors=sub.vertex_colors,
+                face_colors=sub.face_colors,
+                base_rgb=sub.base_rgb,
+            )
+        )
+    return normalized
+
+
+def _weighted_quantiles(
+    values: np.ndarray,
+    weights: np.ndarray,
+    quantiles: tuple[float, ...],
+) -> tuple[float, ...]:
+    """Compute weighted quantiles in ``[0, 1]`` for 1D arrays."""
+    total_w = float(weights.sum())
+    if values.size == 0 or total_w <= 0.0:
+        return tuple(0.0 for _ in quantiles)
+    order = np.argsort(values, kind="mergesort")
+    v_sorted = values[order]
+    cdf = np.cumsum(weights[order], dtype=np.float64) / total_w
+    return tuple(
+        float(v_sorted[min(int(np.searchsorted(cdf, q, side="left")), v_sorted.size - 1)])
+        for q in quantiles
+    )
+
+
+def _apply_dark_albedo_floor(rgb: np.ndarray, floor: float = _MIN_DARK_ALBEDO_RGB) -> np.ndarray:
+    """Lift near-black RGB values so 3D Lambertian shading stays visible without desaturating hues."""
+    rgb_f = rgb.astype(np.float32, copy=False)
+    max_ch = np.max(rgb_f, axis=-1, keepdims=True)
+    deficit = np.maximum(0.0, float(floor) - max_ch)
+    return np.clip(rgb_f + deficit, 0.0, 255.0).astype(np.float32, copy=False)
+
+
+def _sample_texture_at_uv(tex_rgb: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    """Sample an RGB texture at glTF UV coordinates ``(..., 2)`` via nearest-pixel lookup."""
+    th, tw = tex_rgb.shape[:2]
+    tx = np.rint(uv[..., 0] * float(max(tw - 1, 1))).astype(np.int64) % tw
+    ty = np.rint((1.0 - uv[..., 1]) * float(max(th - 1, 1))).astype(np.int64) % th
+    return tex_rgb[ty, tx].astype(np.float32)
+
+
+def _apply_luminance_guard(submeshes: list[_RenderSubmesh]) -> list[_RenderSubmesh]:
+    """Guard against dark or flat mid-gray PBR meshes collapsing into charcoal silhouettes.
+
+    Computes surface-area-weighted foreground brightness, chroma, and contrast across all
+    submeshes:
+    - Untextured flat-colored CADs (no UV texture and low luminance variance) only retain their
+      flat PBR/vertex color when clearly bright (``luma >= 180``, e.g. white parts) or clearly
+      chromatic (``max(RGB) - min(RGB) >= 35``); mid-dark metallic/achromatic flat colors fall
+      back to ``DEFAULT_CAD_GRAY_RGB`` so bare aluminum and black parts keep crisp 3D shading.
+    - Textured or multi-tone meshes preserve their true textures and colors with a gentle minimum
+      dark-albedo floor, falling back to ``DEFAULT_CAD_GRAY_RGB`` only when the surface itself is
+      uniformly dark and featureless.
+    """
+    has_texture = any(sub.texture_rgb is not None and sub.uv is not None for sub in submeshes)
+    luma_chunks: list[np.ndarray] = []
+    val_chunks: list[np.ndarray] = []
+    chroma_chunks: list[np.ndarray] = []
+    weight_chunks: list[np.ndarray] = []
+
+    for sub in submeshes:
+        v0 = sub.vertices[sub.faces[:, 0]]
+        v1 = sub.vertices[sub.faces[:, 1]]
+        v2 = sub.vertices[sub.faces[:, 2]]
+        areas = (0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)).astype(np.float64)
+        valid = areas > 1e-12
+        if not np.any(valid):
+            continue
+        faces_v = sub.faces[valid]
+        areas_v = areas[valid]
+
+        if sub.texture_rgb is not None and sub.uv is not None:
+            tri_uvs = sub.uv[faces_v]  # (F, 3, 2)
+            stencil = _BARY_STENCIL_15 if faces_v.shape[0] <= 1_000 else _BARY_STENCIL_7
+            uv_samples = np.einsum("kb,fbi->fki", stencil, tri_uvs)
+            rgb_samples = _sample_texture_at_uv(sub.texture_rgb, uv_samples).reshape(-1, 3)
+            w_samples = np.repeat(areas_v / float(stencil.shape[0]), stencil.shape[0])
+        elif sub.vertex_colors is not None:
+            rgb_samples = (
+                sub.vertex_colors[faces_v[:, 0]]
+                + sub.vertex_colors[faces_v[:, 1]]
+                + sub.vertex_colors[faces_v[:, 2]]
+            ) / 3.0
+            w_samples = areas_v
+        elif sub.face_colors is not None:
+            rgb_samples = sub.face_colors[valid]
+            w_samples = areas_v
+        else:
+            base = sub.base_rgb if sub.base_rgb is not None else DEFAULT_CAD_GRAY_RGB
+            rgb_samples = np.broadcast_to(base[None, :], (faces_v.shape[0], 3))
+            w_samples = areas_v
+
+        luma = 0.299 * rgb_samples[:, 0] + 0.587 * rgb_samples[:, 1] + 0.114 * rgb_samples[:, 2]
+        val = np.max(rgb_samples, axis=1)
+        chroma = val - np.min(rgb_samples, axis=1)
+        luma_chunks.append(luma.astype(np.float32, copy=False))
+        val_chunks.append(val.astype(np.float32, copy=False))
+        chroma_chunks.append(chroma.astype(np.float32, copy=False))
+        weight_chunks.append(w_samples)
+
+    if not luma_chunks:
+        return submeshes
+
+    all_luma = np.concatenate(luma_chunks, axis=0)
+    all_val = np.concatenate(val_chunks, axis=0)
+    all_chroma = np.concatenate(chroma_chunks, axis=0)
+    all_w = np.concatenate(weight_chunks, axis=0)
+    p5_luma, p90_luma, p95_luma = _weighted_quantiles(all_luma, all_w, (0.05, 0.90, 0.95))
+    (p90_val,) = _weighted_quantiles(all_val, all_w, (0.90,))
+    (p90_chroma,) = _weighted_quantiles(all_chroma, all_w, (0.90,))
+    luma_span = p95_luma - p5_luma
+
+    is_flat_untextured = (not has_texture) and (luma_span < _DARK_ALBEDO_LOW_CONTRAST_SPAN)
+    is_flat_non_distinct = is_flat_untextured and (
+        p90_luma < _FLAT_PBR_BRIGHT_LUMA_THRESH and p90_chroma < _FLAT_PBR_CHROMA_THRESH
+    )
+
+    has_bright_feature = (
+        p95_luma >= _DARK_ALBEDO_BRIGHT_FEATURE_P95_LUMA
+        and luma_span >= _DARK_ALBEDO_BRIGHT_FEATURE_SPAN
+    )
+    is_too_dark = (
+        p90_luma < _DARK_ALBEDO_P90_LUMA_THRESH and p90_val < _DARK_ALBEDO_P90_VAL_THRESH
+    )
+    is_dim_low_contrast = (
+        luma_span < _DARK_ALBEDO_LOW_CONTRAST_SPAN
+        and p90_luma < _DARK_ALBEDO_LOW_CONTRAST_P90_LUMA
+        and p90_val < _DARK_ALBEDO_LOW_CONTRAST_P90_VAL
+    )
+
+    if is_flat_non_distinct or (not has_bright_feature and (is_too_dark or is_dim_low_contrast)):
+        logger.debug(
+            "CAD albedo guard triggered (has_tex=%s, p5=%.1f, p90=%.1f, p95=%.1f, p90_val=%.1f, "
+            "p90_chroma=%.1f); falling back to neutral shaded gray",
+            has_texture,
+            p5_luma,
+            p90_luma,
+            p95_luma,
+            p90_val,
+            p90_chroma,
+        )
+        return [
+            _RenderSubmesh(
+                vertices=sub.vertices,
+                faces=sub.faces,
+                base_rgb=DEFAULT_CAD_GRAY_RGB.copy(),
+            )
+            for sub in submeshes
+        ]
+
+    guarded: list[_RenderSubmesh] = []
+    for sub in submeshes:
+        if sub.texture_rgb is not None and sub.uv is not None:
+            tex_floored = np.rint(_apply_dark_albedo_floor(sub.texture_rgb)).astype(np.uint8)
+            if int(tex_floored.max()) - int(tex_floored.min()) <= 1:
+                guarded.append(
+                    _RenderSubmesh(
+                        vertices=sub.vertices,
+                        faces=sub.faces,
+                        base_rgb=tex_floored.reshape(-1, 3).mean(axis=0).astype(np.float32),
+                    )
+                )
+            else:
+                guarded.append(
+                    _RenderSubmesh(
+                        vertices=sub.vertices,
+                        faces=sub.faces,
+                        uv=sub.uv,
+                        texture_rgb=np.ascontiguousarray(tex_floored),
+                    )
+                )
+        elif sub.vertex_colors is not None:
+            guarded.append(
+                _RenderSubmesh(
+                    vertices=sub.vertices,
+                    faces=sub.faces,
+                    vertex_colors=_apply_dark_albedo_floor(sub.vertex_colors),
+                )
+            )
+        elif sub.face_colors is not None:
+            guarded.append(
+                _RenderSubmesh(
+                    vertices=sub.vertices,
+                    faces=sub.faces,
+                    face_colors=_apply_dark_albedo_floor(sub.face_colors),
+                )
+            )
+        else:
+            base = sub.base_rgb if sub.base_rgb is not None else DEFAULT_CAD_GRAY_RGB
+            guarded.append(
+                _RenderSubmesh(
+                    vertices=sub.vertices,
+                    faces=sub.faces,
+                    base_rgb=_apply_dark_albedo_floor(base),
+                )
+            )
+    return guarded
+
+
+def _bake_submesh_vertex_colors(sub: _RenderSubmesh) -> np.ndarray:
+    """Bake any submesh appearance (texture/face/base color) into per-vertex RGB for decimation."""
+    num_v = sub.vertices.shape[0]
+    if sub.vertex_colors is not None:
+        return sub.vertex_colors
+    if sub.texture_rgb is not None and sub.uv is not None:
+        return _sample_texture_at_uv(sub.texture_rgb, sub.uv)
+    if sub.face_colors is not None:
+        acc = np.zeros((num_v, 3), dtype=np.float32)
+        cnt = np.zeros((num_v, 1), dtype=np.float32)
+        for corner in range(3):
+            np.add.at(acc, sub.faces[:, corner], sub.face_colors)
+            np.add.at(cnt, sub.faces[:, corner], 1.0)
+        return np.where(cnt > 0.0, acc / np.maximum(cnt, 1.0), DEFAULT_CAD_GRAY_RGB[None, :])
+    base = sub.base_rgb if sub.base_rgb is not None else DEFAULT_CAD_GRAY_RGB
+    return np.broadcast_to(base[None, :], (num_v, 3)).copy()
+
+
+def _draw_textured_triangle(
+    rgba: np.ndarray,
+    pts_i32: np.ndarray,
+    pts_f32: np.ndarray,
+    uv_px: np.ndarray,
+    tex_rgb: np.ndarray,
+    shade: float,
+    fallback_col: list[int],
+    image_size: int,
+) -> None:
+    """Rasterize one UV-textured triangle onto ``rgba`` with affine warp and Lambertian shade."""
+    x0 = max(0, int(pts_i32[:, 0].min()))
+    y0 = max(0, int(pts_i32[:, 1].min()))
+    x1 = min(image_size, int(pts_i32[:, 0].max()) + 1)
+    y1 = min(image_size, int(pts_i32[:, 1].max()) + 1)
+    bw = x1 - x0
+    bh = y1 - y0
+    if bw <= 0 or bh <= 0:
+        return
+    if bw <= 2 and bh <= 2:
+        cv2.fillConvexPoly(rgba, pts_i32, fallback_col)
+        return
+
+    uv_det = abs(
+        float(
+            (uv_px[1, 0] - uv_px[0, 0]) * (uv_px[2, 1] - uv_px[0, 1])
+            - (uv_px[1, 1] - uv_px[0, 1]) * (uv_px[2, 0] - uv_px[0, 0])
+        )
+    )
+    if uv_det < 1e-4:
+        cv2.fillConvexPoly(rgba, pts_i32, fallback_col)
+        return
+
+    dst = np.empty((3, 2), dtype=np.float32)
+    dst[:, 0] = pts_f32[:, 0] - float(x0)
+    dst[:, 1] = pts_f32[:, 1] - float(y0)
+    dst_det = abs(
+        float(
+            (dst[1, 0] - dst[0, 0]) * (dst[2, 1] - dst[0, 1])
+            - (dst[1, 1] - dst[0, 1]) * (dst[2, 0] - dst[0, 0])
+        )
+    )
+    if dst_det < 1e-4:
+        cv2.fillConvexPoly(rgba, pts_i32, fallback_col)
+        return
+
+    th, tw = tex_rgb.shape[:2]
+    in_bounds = (
+        float(uv_px[:, 0].min()) >= 0.0
+        and float(uv_px[:, 0].max()) <= float(tw - 1)
+        and float(uv_px[:, 1].min()) >= 0.0
+        and float(uv_px[:, 1].max()) <= float(th - 1)
+    )
+    border_mode = cv2.BORDER_REPLICATE if in_bounds else cv2.BORDER_WRAP
+    affine = cv2.getAffineTransform(uv_px, dst)
+    warped = cv2.warpAffine(
+        tex_rgb,
+        affine,
+        (bw, bh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=border_mode,
+    )
+    shaded = cv2.convertScaleAbs(warped, alpha=shade)
+    tri_mask = np.zeros((bh, bw), dtype=np.uint8)
+    local_pts = pts_i32 - np.array([x0, y0], dtype=np.int32)
+    cv2.fillConvexPoly(tri_mask, local_pts, 255)
+    mask_bool = tri_mask > 0
+    roi = rgba[y0:y1, x0:x1]
+    roi[mask_bool, :3] = shaded[mask_bool]
+    roi[mask_bool, 3] = 255
+
+
+def _expand_inplane_rotations(
+    rgb_views: np.ndarray,
+    mask_views: np.ndarray,
+    num_inplane_rotations: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Expand base rendered views with ``num_inplane_rotations`` uniform in-plane roll angles."""
+    if num_inplane_rotations == 1:
+        return rgb_views, mask_views
+    if num_inplane_rotations == 4:
+        rgb_parts = [rgb_views] + [np.rot90(rgb_views, k=k, axes=(1, 2)) for k in (1, 2, 3)]
+        mask_parts = [mask_views] + [np.rot90(mask_views, k=k, axes=(1, 2)) for k in (1, 2, 3)]
+        return (
+            np.ascontiguousarray(np.concatenate(rgb_parts, axis=0)),
+            np.ascontiguousarray(np.concatenate(mask_parts, axis=0)),
+        )
+    if num_inplane_rotations == 2:
+        return (
+            np.ascontiguousarray(
+                np.concatenate([rgb_views, np.rot90(rgb_views, k=2, axes=(1, 2))], axis=0)
+            ),
+            np.ascontiguousarray(
+                np.concatenate([mask_views, np.rot90(mask_views, k=2, axes=(1, 2))], axis=0)
+            ),
+        )
+
+    height, width = rgb_views.shape[1], rgb_views.shape[2]
+    center = (0.5 * float(width - 1), 0.5 * float(height - 1))
+    rgb_parts = [rgb_views]
+    mask_parts = [mask_views]
+    for rot_idx in range(1, num_inplane_rotations):
+        angle_deg = 360.0 * float(rot_idx) / float(num_inplane_rotations)
+        rot_mat = cv2.getRotationMatrix2D(center, angle_deg, 1.0)
+        rot_rgb = np.empty_like(rgb_views)
+        rot_mask = np.empty_like(mask_views)
+        for v_idx in range(rgb_views.shape[0]):
+            rot_rgb[v_idx] = cv2.warpAffine(
+                rgb_views[v_idx],
+                rot_mat,
+                (width, height),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0),
+            )
+            rot_mask[v_idx] = (
+                cv2.warpAffine(
+                    mask_views[v_idx].astype(np.uint8),
+                    rot_mat,
+                    (width, height),
+                    flags=cv2.INTER_NEAREST,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0,
+                )
+                > 0
+            )
+        rgb_parts.append(rot_rgb)
+        mask_parts.append(rot_mask)
+    return (
+        np.ascontiguousarray(np.concatenate(rgb_parts, axis=0)),
+        np.ascontiguousarray(np.concatenate(mask_parts, axis=0)),
+    )
+
+
 def _normalize_vertex_colors(vertex_colors: np.ndarray | None, num_vertices: int) -> np.ndarray | None:
     """Validate and convert optional vertex colors to float32 RGB in ``[0, 255]``."""
     if vertex_colors is None:
@@ -471,31 +1203,43 @@ def render_cad_templates(
     faces: np.ndarray,
     *,
     vertex_colors: np.ndarray | None = None,
+    mesh_path: Path | str | None = None,
     num_views: int = 42,
+    num_inplane_rotations: int = DEFAULT_NUM_INPLANE_ROTATIONS,
     image_size: int = 224,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """Render shaded multi-view RGB images and silhouettes of a CAD mesh on CPU.
 
-    Uses a vectorized depth-sorted painter's algorithm with two-sided Lambertian shading and
-    ``cv2.fillConvexPoly``. Meshes exceeding 15,000 faces are decimated via voxel vertex
-    clustering so 42 views render well under 300 ms on CPU.
+    Uses a vectorized depth-sorted painter's algorithm with two-sided Lambertian shading,
+    ``cv2.fillConvexPoly`` for solid-colored triangles, and OpenCV affine UV warping for
+    textured submeshes when ``mesh_path`` supplies PBR/material textures. Applies a dark-albedo
+    luminance guard so uniformly near-black meshes fall back to neutral shaded gray while
+    high-contrast textured meshes preserve labels and surface markings. Meshes exceeding
+    ``MAX_RENDER_FACES`` (15,000) faces are decimated via voxel vertex clustering.
 
     Args:
         vertices_mm: Mesh vertex coordinates in millimeters, shape ``(N, 3)``.
         faces: Triangle vertex indices, shape ``(F, 3)``.
         vertex_colors: Optional per-vertex RGB colors, shape ``(N, 3)`` (uint8 ``[0, 255]`` or
             float ``[0, 1]``/``[0, 255]``). Defaults to neutral shaded light gray.
+        mesh_path: Optional path to the original CAD asset (``.glb``, ``.gltf``, ``.obj``,
+            ``.ply``) for loading UV textures and material colors via lazy ``trimesh`` import.
         num_views: Number of viewpoints to render (42 uses icosphere subdivision 1).
+        num_inplane_rotations: Number of uniform in-plane roll augmentations per viewpoint
+            (default ``4`` for ``0/90/180/270`` degrees via ``np.rot90``).
         image_size: Square output image resolution in pixels.
 
     Returns:
-        Tuple ``(rgb_uint8 [V, H, W, 3], masks_bool [V, H, W], extents_m [3], diameter_m)``.
+        Tuple ``(rgb_uint8 [V*R, H, W, 3], masks_bool [V*R, H, W], extents_m [3], diameter_m)``.
 
     Raises:
-        ValueError: If inputs have invalid shapes or ``num_views`` / ``image_size`` < 1.
+        ValueError: If inputs have invalid shapes or ``num_views`` / ``num_inplane_rotations`` /
+            ``image_size`` < 1.
     """
     if num_views < 1:
         raise ValueError(f"num_views must be >= 1, got {num_views}")
+    if num_inplane_rotations < 1:
+        raise ValueError(f"num_inplane_rotations must be >= 1, got {num_inplane_rotations}")
     if image_size < 1:
         raise ValueError(f"image_size must be >= 1, got {image_size}")
 
@@ -512,21 +1256,122 @@ def render_cad_templates(
     verts_m = verts_raw.astype(np.float64) * 1e-3
     extents_m, diameter_m = _compute_mesh_extents_and_diameter(verts_m)
 
-    # Center mesh at bounding-box midpoint and normalize scale for rendering.
-    vmin = verts_raw.min(axis=0)
-    vmax = verts_raw.max(axis=0)
-    center = 0.5 * (vmin + vmax)
-    centered_v = (verts_raw - center).astype(np.float32)
-
-    render_v, render_f, render_c = _decimate_by_vertex_clustering(
-        centered_v, faces_raw, colors_norm
+    total_views = num_views * num_inplane_rotations
+    submeshes = (
+        _load_submeshes_from_path(mesh_path, verts_raw) if mesh_path is not None else None
     )
+    if submeshes is None:
+        vmin = verts_raw.min(axis=0)
+        vmax = verts_raw.max(axis=0)
+        center = 0.5 * (vmin + vmax)
+        centered_v = (verts_raw - center).astype(np.float32)
+        submeshes = [
+            _RenderSubmesh(
+                vertices=centered_v,
+                faces=faces_raw,
+                vertex_colors=colors_norm,
+                base_rgb=None if colors_norm is not None else DEFAULT_CAD_GRAY_RGB.copy(),
+            )
+        ]
+
+    # Guard against uniformly near-black meshes collapsing to black-on-black silhouettes.
+    has_explicit_appearance = any(
+        sub.texture_rgb is not None
+        or sub.vertex_colors is not None
+        or sub.face_colors is not None
+        or (sub.base_rgb is not None and not np.allclose(sub.base_rgb, DEFAULT_CAD_GRAY_RGB))
+        for sub in submeshes
+    )
+    if has_explicit_appearance:
+        submeshes = _apply_luminance_guard(submeshes)
+
+    total_raw_faces = sum(sub.faces.shape[0] for sub in submeshes)
+    textures: list[np.ndarray] = []
+    face_tex_id: np.ndarray | None = None
+    face_uv_px: np.ndarray | None = None
+
+    if total_raw_faces > MAX_RENDER_FACES:
+        # Huge mesh: bake appearance into vertex colors and decimate via voxel vertex clustering.
+        all_verts_list: list[np.ndarray] = []
+        all_faces_list: list[np.ndarray] = []
+        all_vc_list: list[np.ndarray] = []
+        all_neutral = all(
+            sub.texture_rgb is None
+            and sub.vertex_colors is None
+            and sub.face_colors is None
+            and (sub.base_rgb is None or np.allclose(sub.base_rgb, DEFAULT_CAD_GRAY_RGB))
+            for sub in submeshes
+        )
+        v_offset = 0
+        for sub in submeshes:
+            all_verts_list.append(sub.vertices)
+            all_faces_list.append(sub.faces + v_offset)
+            if not all_neutral:
+                all_vc_list.append(_bake_submesh_vertex_colors(sub))
+            v_offset += sub.vertices.shape[0]
+        cat_v = np.concatenate(all_verts_list, axis=0)
+        cat_f = np.concatenate(all_faces_list, axis=0).astype(np.int32, copy=False)
+        cat_c = None if all_neutral else np.concatenate(all_vc_list, axis=0).astype(np.float32, copy=False)
+        render_v, render_f, render_c = _decimate_by_vertex_clustering(cat_v, cat_f, cat_c)
+        face_base_rgb_all = (
+            (render_c[render_f[:, 0]] + render_c[render_f[:, 1]] + render_c[render_f[:, 2]]) / 3.0
+            if render_c is not None
+            else np.broadcast_to(DEFAULT_CAD_GRAY_RGB[None, :], (render_f.shape[0], 3)).copy()
+        )
+    else:
+        all_verts_list = []
+        all_faces_list = []
+        face_rgb_list: list[np.ndarray] = []
+        face_tex_id_list: list[np.ndarray] = []
+        face_uv_px_list: list[np.ndarray] = []
+        v_offset = 0
+
+        for sub in submeshes:
+            num_f = sub.faces.shape[0]
+            all_verts_list.append(sub.vertices)
+            all_faces_list.append(sub.faces + v_offset)
+
+            if sub.texture_rgb is not None and sub.uv is not None:
+                tex_idx = len(textures)
+                textures.append(sub.texture_rgb)
+                th, tw = sub.texture_rgb.shape[:2]
+                tri_uv = sub.uv[sub.faces]  # (F, 3, 2)
+                uv_px = np.empty((num_f, 3, 2), dtype=np.float32)
+                uv_px[:, :, 0] = tri_uv[:, :, 0] * float(max(tw - 1, 1))
+                uv_px[:, :, 1] = (1.0 - tri_uv[:, :, 1]) * float(max(th - 1, 1))
+                centroid_uv = tri_uv.mean(axis=1)
+                face_rgb_list.append(_sample_texture_at_uv(sub.texture_rgb, centroid_uv))
+                face_tex_id_list.append(np.full((num_f,), tex_idx, dtype=np.int32))
+                face_uv_px_list.append(uv_px)
+            else:
+                if sub.vertex_colors is not None:
+                    f_rgb = (
+                        sub.vertex_colors[sub.faces[:, 0]]
+                        + sub.vertex_colors[sub.faces[:, 1]]
+                        + sub.vertex_colors[sub.faces[:, 2]]
+                    ) / 3.0
+                elif sub.face_colors is not None:
+                    f_rgb = sub.face_colors
+                else:
+                    base = sub.base_rgb if sub.base_rgb is not None else DEFAULT_CAD_GRAY_RGB
+                    f_rgb = np.broadcast_to(base[None, :], (num_f, 3)).copy()
+                face_rgb_list.append(f_rgb.astype(np.float32, copy=False))
+                face_tex_id_list.append(np.full((num_f,), -1, dtype=np.int32))
+                face_uv_px_list.append(np.zeros((num_f, 3, 2), dtype=np.float32))
+            v_offset += sub.vertices.shape[0]
+
+        render_v = np.concatenate(all_verts_list, axis=0).astype(np.float32, copy=False)
+        render_f = np.concatenate(all_faces_list, axis=0).astype(np.int32, copy=False)
+        face_base_rgb_all = np.concatenate(face_rgb_list, axis=0).astype(np.float32, copy=False)
+        if textures:
+            face_tex_id = np.concatenate(face_tex_id_list, axis=0)
+            face_uv_px = np.concatenate(face_uv_px_list, axis=0)
 
     radii = np.linalg.norm(render_v, axis=1)
     radius = float(radii.max())
     if radius <= 1e-9:
-        rgb_empty = np.zeros((num_views, image_size, image_size, 3), dtype=np.uint8)
-        masks_empty = np.zeros((num_views, image_size, image_size), dtype=bool)
+        rgb_empty = np.zeros((total_views, image_size, image_size, 3), dtype=np.uint8)
+        masks_empty = np.zeros((total_views, image_size, image_size), dtype=bool)
         return rgb_empty, masks_empty, extents_m, diameter_m
 
     # Precompute per-face normals and base RGB colors once across all views.
@@ -543,22 +1388,19 @@ def render_cad_templates(
         v0 = v0[valid_face_mask]
         v1 = v1[valid_face_mask]
         v2 = v2[valid_face_mask]
+        face_base_rgb = face_base_rgb_all[valid_face_mask]
+        if face_tex_id is not None and face_uv_px is not None:
+            face_tex_id = face_tex_id[valid_face_mask]
+            face_uv_px = face_uv_px[valid_face_mask]
+    else:
+        face_base_rgb = face_base_rgb_all
     if render_f.shape[0] == 0:
-        rgb_empty = np.zeros((num_views, image_size, image_size, 3), dtype=np.uint8)
-        masks_empty = np.zeros((num_views, image_size, image_size), dtype=bool)
+        rgb_empty = np.zeros((total_views, image_size, image_size, 3), dtype=np.uint8)
+        masks_empty = np.zeros((total_views, image_size, image_size), dtype=bool)
         return rgb_empty, masks_empty, extents_m, diameter_m
 
     face_normals = (face_normals / normal_lens).astype(np.float32)
     face_centers = ((v0 + v1 + v2) / 3.0).astype(np.float32)
-
-    if render_c is not None:
-        face_base_rgb = (
-            render_c[render_f[:, 0]] + render_c[render_f[:, 1]] + render_c[render_f[:, 2]]
-        ) / 3.0
-    else:
-        face_base_rgb = np.broadcast_to(
-            DEFAULT_CAD_GRAY_RGB[None, :], (render_f.shape[0], 3)
-        ).copy()
 
     # Check if the mesh is a closed outward- or inward-oriented solid so safe back-face culling
     # can cut rasterization work in half. Only cull when orientation consistency is strong.
@@ -581,6 +1423,7 @@ def render_cad_templates(
     masks_out = np.zeros((num_views, image_size, image_size), dtype=bool)
 
     fill_convex = cv2.fillConvexPoly
+    has_textures = bool(textures and face_tex_id is not None and face_uv_px is not None)
 
     for view_idx in range(num_views):
         rot = _look_at_rotation(viewpoints[view_idx])
@@ -592,6 +1435,11 @@ def render_cad_templates(
         uv_i32 = np.empty((render_v.shape[0], 2), dtype=np.int32)
         uv_i32[:, 0] = np.rint(u_v).astype(np.int32)
         uv_i32[:, 1] = np.rint(v_coord).astype(np.int32)
+        uv_f32: np.ndarray | None = None
+        if has_textures:
+            uv_f32 = np.empty((render_v.shape[0], 2), dtype=np.float32)
+            uv_f32[:, 0] = u_v
+            uv_f32[:, 1] = v_coord
 
         n_cam = face_normals @ rot.T
         c_cam = face_centers @ rot.T
@@ -632,7 +1480,8 @@ def render_cad_templates(
             np.rint(face_base_rgb[order] * shade[:, None]), 0.0, 255.0
         ).astype(np.uint8)
 
-        tris_pts = uv_i32[render_f[order]]  # (K, 3, 2) int32
+        ordered_faces = render_f[order]
+        tris_pts = uv_i32[ordered_faces]  # (K, 3, 2) int32
         # Skip degenerate zero-area projected triangles.
         dx1 = tris_pts[:, 1, 0] - tris_pts[:, 0, 0]
         dy1 = tris_pts[:, 1, 1] - tris_pts[:, 0, 1]
@@ -649,13 +1498,37 @@ def render_cad_templates(
         colors_rgba[:, :3] = tri_colors
         colors_rgba[:, 3] = 255
         colors_list = colors_rgba.tolist()
-        for pts, col in zip(tris_pts, colors_list, strict=True):
-            fill_convex(rgba, pts, col)
+
+        if not has_textures:
+            for pts, col in zip(tris_pts, colors_list, strict=True):
+                fill_convex(rgba, pts, col)
+        else:
+            assert face_tex_id is not None and face_uv_px is not None and uv_f32 is not None
+            order_kept = order[non_zero_area]
+            vis_tex_ids = face_tex_id[order_kept].tolist()
+            vis_uv_px = face_uv_px[order_kept]
+            vis_pts_f32 = uv_f32[ordered_faces[non_zero_area]]
+            vis_shade = shade[non_zero_area].tolist()
+            for idx_k, tex_id in enumerate(vis_tex_ids):
+                if tex_id < 0:
+                    fill_convex(rgba, tris_pts[idx_k], colors_list[idx_k])
+                else:
+                    _draw_textured_triangle(
+                        rgba,
+                        tris_pts[idx_k],
+                        vis_pts_f32[idx_k],
+                        vis_uv_px[idx_k],
+                        textures[tex_id],
+                        float(vis_shade[idx_k]),
+                        colors_list[idx_k],
+                        image_size,
+                    )
 
         rgb_out[view_idx] = rgba[:, :, :3]
         masks_out[view_idx] = rgba[:, :, 3] > 0
 
-    return rgb_out, masks_out, extents_m, diameter_m
+    rgb_final, masks_final = _expand_inplane_rotations(rgb_out, masks_out, num_inplane_rotations)
+    return rgb_final, masks_final, extents_m, diameter_m
 
 
 def compute_cad_sha256(
@@ -663,18 +1536,22 @@ def compute_cad_sha256(
     faces: np.ndarray,
     *,
     vertex_colors: np.ndarray | None = None,
+    mesh_path: Path | str | None = None,
     num_views: int = 42,
+    num_inplane_rotations: int = DEFAULT_NUM_INPLANE_ROTATIONS,
     patch_grid: int = 16,
     descriptor_id: str = "",
     precision: str = "",
 ) -> str:
-    """Compute a deterministic SHA-256 hex digest from CAD geometry, colors, and bank params.
+    """Compute a deterministic SHA-256 hex digest from CAD geometry, appearance, and bank params.
 
     Args:
         vertices_mm: Mesh vertex coordinates in millimeters, shape ``(N, 3)``.
         faces: Triangle vertex indices, shape ``(F, 3)``.
         vertex_colors: Optional per-vertex RGB colors, shape ``(N, 3)``.
+        mesh_path: Optional path to the source CAD asset whose file bytes are hashed when present.
         num_views: Number of rendered viewpoints.
+        num_inplane_rotations: Number of in-plane roll augmentations per viewpoint.
         patch_grid: Side length of the DINOv2 patch grid.
         descriptor_id: Optional identifier/fingerprint of the descriptor model or plan file.
         precision: Optional inference precision string (e.g., ``"fp16"``, ``"fp32"``).
@@ -687,7 +1564,9 @@ def compute_cad_sha256(
     desc_bytes = descriptor_id.encode("utf-8")
     prec_bytes = precision.encode("utf-8")
     hasher.update(
-        f"|v={num_views}|p={patch_grid}|dlen={len(desc_bytes)}|".encode("ascii")
+        f"|v={num_views}|r={num_inplane_rotations}|p={patch_grid}|dlen={len(desc_bytes)}|".encode(
+            "ascii"
+        )
     )
     hasher.update(desc_bytes)
     hasher.update(f"|plen={len(prec_bytes)}|".encode("ascii"))
@@ -708,6 +1587,23 @@ def compute_cad_sha256(
     else:
         hasher.update(b"nocolors")
 
+    if mesh_path is not None:
+        path = Path(mesh_path)
+        if path.is_file():
+            file_hasher = hashlib.sha256()
+            file_size = 0
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    file_size += len(chunk)
+                    file_hasher.update(chunk)
+            hasher.update(
+                f"|meshfile:{file_size}:{file_hasher.hexdigest()}".encode("ascii")
+            )
+        else:
+            hasher.update(b"|nomeshfile")
+    else:
+        hasher.update(b"|nomeshfile")
+
     return hasher.hexdigest()
 
 
@@ -722,6 +1618,7 @@ def _try_load_cached_bank(
     expected_sha256: str,
     *,
     num_views: int,
+    num_inplane_rotations: int,
     patch_grid: int,
 ) -> CadTemplateBank | None:
     """Load and validate a cached ``CadTemplateBank`` from disk, returning ``None`` on miss."""
@@ -738,6 +1635,10 @@ def _try_load_cached_bank(
             extents_m = np.asarray(data["extents_m"], dtype=np.float32)
             diameter_m = float(data["diameter_m"].item())
             template_areas = np.asarray(data["template_areas"], dtype=np.float32)
+            template_aspect_ratios = np.asarray(data["template_aspect_ratios"], dtype=np.float32)
+            template_fill_ratios = np.asarray(data["template_fill_ratios"], dtype=np.float32)
+            template_proj_extents_m = np.asarray(data["template_proj_extents_m"], dtype=np.float32)
+            stored_rolls = int(data["num_inplane_rotations"].item())
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error, EOFError) as exc:
         logger.warning("Ignoring corrupt CAD template cache %s: %s", cache_path, exc)
         return None
@@ -753,6 +1654,10 @@ def _try_load_cached_bank(
         or patch_fg_masks.shape != (num_views, expected_patches)
         or extents_m.shape != (3,)
         or template_areas.shape != (num_views,)
+        or template_aspect_ratios.shape != (num_views,)
+        or template_fill_ratios.shape != (num_views,)
+        or template_proj_extents_m.shape != (num_views, 2)
+        or stored_rolls != num_inplane_rotations
     ):
         logger.warning("Ignoring shape-mismatched CAD template cache %s", cache_path)
         return None
@@ -765,6 +1670,10 @@ def _try_load_cached_bank(
         extents_m=extents_m,
         diameter_m=diameter_m,
         template_areas=template_areas,
+        template_aspect_ratios=template_aspect_ratios,
+        template_fill_ratios=template_fill_ratios,
+        template_proj_extents_m=template_proj_extents_m,
+        num_inplane_rotations=stored_rolls,
     )
 
 
@@ -780,6 +1689,22 @@ def _save_cached_bank(cache_path: Path, bank: CadTemplateBank) -> None:
         )
         os.close(fd)
         tmp_path = Path(tmp_name)
+        num_views = int(bank.cls_tokens.shape[0])
+        aspect_ratios = (
+            bank.template_aspect_ratios
+            if bank.template_aspect_ratios is not None
+            else np.ones((num_views,), dtype=np.float32)
+        )
+        fill_ratios = (
+            bank.template_fill_ratios
+            if bank.template_fill_ratios is not None
+            else np.ones((num_views,), dtype=np.float32)
+        )
+        proj_extents = (
+            bank.template_proj_extents_m
+            if bank.template_proj_extents_m is not None
+            else np.zeros((num_views, 2), dtype=np.float32)
+        )
         np.savez_compressed(
             tmp_path,
             cad_sha256=np.array(bank.cad_sha256),
@@ -789,6 +1714,10 @@ def _save_cached_bank(cache_path: Path, bank: CadTemplateBank) -> None:
             extents_m=bank.extents_m,
             diameter_m=np.array(bank.diameter_m, dtype=np.float64),
             template_areas=bank.template_areas,
+            template_aspect_ratios=aspect_ratios,
+            template_fill_ratios=fill_ratios,
+            template_proj_extents_m=proj_extents,
+            num_inplane_rotations=np.array(bank.num_inplane_rotations, dtype=np.int32),
         )
         os.replace(tmp_path, cache_path)
     except OSError as exc:
@@ -811,19 +1740,22 @@ def build_or_load_template_bank(
     *,
     cache_dir: Path | None = None,
     vertex_colors: np.ndarray | None = None,
+    mesh_path: Path | str | None = None,
     num_views: int = 42,
+    num_inplane_rotations: int = DEFAULT_NUM_INPLANE_ROTATIONS,
     patch_grid: int = 16,
     descriptor_id: str = "",
     precision: str = "",
 ) -> CadTemplateBank:
     """Build or load a cached multi-view DINOv2 template bank for a CAD model.
 
-    Computes a deterministic SHA-256 hash of the mesh geometry, optional vertex colors, and
-    descriptor configuration. If ``cache_dir`` contains a matching compressed ``.npz`` archive,
-    it is loaded directly without rendering or running ``encode_crops_fn``. Otherwise, renders
-    ``num_views`` shaded templates, tightly crops and ImageNet-normalizes them to ``224x224``,
-    encodes them in batches of at most 64 via ``encode_crops_fn``, validates descriptor shapes,
-    and best-effort saves the cache if ``cache_dir`` is provided.
+    Computes a deterministic SHA-256 hash of the mesh geometry, optional appearance/mesh file,
+    roll count, and descriptor configuration. If ``cache_dir`` contains a matching compressed
+    ``.npz`` archive, it is loaded directly without rendering or running ``encode_crops_fn``.
+    Otherwise, renders ``num_views * num_inplane_rotations`` shaded templates, tightly crops and
+    ImageNet-normalizes them to ``224x224``, encodes them in batches of at most 64 via
+    ``encode_crops_fn``, validates descriptor shapes, and best-effort saves the cache if
+    ``cache_dir`` is provided.
 
     Args:
         cad_key: Human-readable identifier for the CAD object (used in cache filenames).
@@ -833,7 +1765,9 @@ def build_or_load_template_bank(
             ``(cls_tokens [B, D], patch_tokens [B, P, D])``.
         cache_dir: Optional directory for compressed ``.npz`` template cache files.
         vertex_colors: Optional per-vertex RGB colors, shape ``(N, 3)``.
+        mesh_path: Optional path to the source CAD asset for UV texture / material rendering.
         num_views: Number of rendered viewpoints.
+        num_inplane_rotations: Number of uniform in-plane roll augmentations per viewpoint.
         patch_grid: Side length of the DINOv2 patch grid (16 for ViT-S/14 at 224x224).
         descriptor_id: Optional identifier/fingerprint of the descriptor model or plan file.
         precision: Optional inference precision string (e.g., ``"fp16"``, ``"fp32"``).
@@ -842,16 +1776,22 @@ def build_or_load_template_bank(
         Populated ``CadTemplateBank`` with L2-normalized CLS and patch tokens.
 
     Raises:
-        ValueError: If ``patch_grid < 1`` or ``encode_crops_fn`` returns mismatched shapes.
+        ValueError: If ``patch_grid < 1``, ``num_inplane_rotations < 1``, or ``encode_crops_fn``
+            returns mismatched shapes.
     """
     if patch_grid < 1:
         raise ValueError(f"patch_grid must be >= 1, got {patch_grid}")
+    if num_inplane_rotations < 1:
+        raise ValueError(f"num_inplane_rotations must be >= 1, got {num_inplane_rotations}")
 
+    total_templates = num_views * num_inplane_rotations
     cad_sha256 = compute_cad_sha256(
         vertices_mm,
         faces,
         vertex_colors=vertex_colors,
+        mesh_path=mesh_path,
         num_views=num_views,
+        num_inplane_rotations=num_inplane_rotations,
         patch_grid=patch_grid,
         descriptor_id=descriptor_id,
         precision=precision,
@@ -863,7 +1803,8 @@ def build_or_load_template_bank(
         cached = _try_load_cached_bank(
             cache_path,
             cad_sha256,
-            num_views=num_views,
+            num_views=total_templates,
+            num_inplane_rotations=num_inplane_rotations,
             patch_grid=patch_grid,
         )
         if cached is not None:
@@ -874,14 +1815,27 @@ def build_or_load_template_bank(
         vertices_mm,
         faces,
         vertex_colors=vertex_colors,
+        mesh_path=mesh_path,
         num_views=num_views,
+        num_inplane_rotations=num_inplane_rotations,
         image_size=crop_size,
     )
     template_areas = mask_views.mean(axis=(1, 2)).astype(np.float32)
+    template_aspect_ratios = np.empty((total_templates,), dtype=np.float32)
+    template_fill_ratios = np.empty((total_templates,), dtype=np.float32)
+    for idx in range(total_templates):
+        ar_i, fill_i, _ = compute_mask_shape_stats(mask_views[idx])
+        template_aspect_ratios[idx] = ar_i
+        template_fill_ratios[idx] = fill_i
+    template_proj_extents_m = _compute_view_projected_extents_m(
+        vertices_mm,
+        num_views=num_views,
+        num_inplane_rotations=num_inplane_rotations,
+    )
 
-    crops = np.empty((num_views, 3, crop_size, crop_size), dtype=np.float32)
-    patch_fg_masks = np.empty((num_views, patch_grid * patch_grid), dtype=bool)
-    for idx in range(num_views):
+    crops = np.empty((total_templates, 3, crop_size, crop_size), dtype=np.float32)
+    patch_fg_masks = np.empty((total_templates, patch_grid * patch_grid), dtype=bool)
+    for idx in range(total_templates):
         crop_chw, fg_mask = crop_and_normalize_masked_rgb(
             rgb_views[idx],
             mask_views[idx],
@@ -894,7 +1848,7 @@ def build_or_load_template_bank(
 
     cls_batches: list[np.ndarray] = []
     patch_batches: list[np.ndarray] = []
-    for start in range(0, num_views, MAX_ENCODE_BATCH):
+    for start in range(0, total_templates, MAX_ENCODE_BATCH):
         batch = np.ascontiguousarray(crops[start : start + MAX_ENCODE_BATCH], dtype=np.float32)
         cls_b, patch_b = encode_crops_fn(batch)
         cls_batches.append(np.asarray(cls_b, dtype=np.float32))
@@ -906,17 +1860,17 @@ def build_or_load_template_bank(
     expected_patches = patch_grid * patch_grid
     if (
         cls_tokens.ndim != 2
-        or cls_tokens.shape[0] != num_views
+        or cls_tokens.shape[0] != total_templates
         or cls_tokens.shape[1] == 0
         or patch_tokens.ndim != 3
-        or patch_tokens.shape[:2] != (num_views, expected_patches)
+        or patch_tokens.shape[:2] != (total_templates, expected_patches)
         or cls_tokens.shape[1] != patch_tokens.shape[2]
     ):
         raise ValueError(
             "encode_crops_fn returned incompatible descriptor shapes: "
             f"cls_tokens={cls_tokens.shape}, patch_tokens={patch_tokens.shape}; "
-            f"expected cls_tokens=({num_views}, D>0) and "
-            f"patch_tokens=({num_views}, {expected_patches}, D)"
+            f"expected cls_tokens=({total_templates}, D>0) and "
+            f"patch_tokens=({total_templates}, {expected_patches}, D)"
         )
 
     bank = CadTemplateBank(
@@ -927,6 +1881,10 @@ def build_or_load_template_bank(
         extents_m=extents_m,
         diameter_m=diameter_m,
         template_areas=template_areas,
+        template_aspect_ratios=template_aspect_ratios,
+        template_fill_ratios=template_fill_ratios,
+        template_proj_extents_m=template_proj_extents_m,
+        num_inplane_rotations=num_inplane_rotations,
     )
     if cache_path is not None:
         _save_cached_bank(cache_path, bank)

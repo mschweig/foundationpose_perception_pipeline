@@ -9,8 +9,10 @@ import inspect
 import math
 import os
 import stat
+import sys
 import tempfile
 import time
+import types
 import unittest
 import zipfile
 from pathlib import Path
@@ -18,8 +20,12 @@ from unittest import mock
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from foundationpose_perception_pipeline.inference.cad_seg import (
+    DEFAULT_CONSENSUS_IOU_FLOOR,
+    DEFAULT_CONSENSUS_MIN_HITS,
+    DEFAULT_NUM_INPLANE_ROTATIONS,
     DEFAULT_TOP_K,
     CadTemplateBank,
     SceneProposals,
@@ -34,6 +40,18 @@ from foundationpose_perception_pipeline.inference.cad_seg import (
     sample_depth_filtered_grid,
     score_proposals_for_cad,
     score_single_mask_for_cad,
+)
+from foundationpose_perception_pipeline.inference.cad_seg.amg import (
+    DEFAULT_CONSENSUS_MAX_AREA_FRAC,
+    DEFAULT_CONSENSUS_MAX_MASKS,
+)
+from foundationpose_perception_pipeline.inference.cad_seg.scoring import (
+    _compute_appearance_scores,
+    _view_coupled_geometric_consistency_score,
+)
+from foundationpose_perception_pipeline.inference.cad_seg.templates import (
+    TEMPLATE_CACHE_VERSION,
+    _try_load_cached_bank,
 )
 
 
@@ -264,7 +282,9 @@ class TemplatesTest(unittest.TestCase):
 
     def test_render_cad_templates_cube_and_cylinder_geometry(self) -> None:
         cube_v, cube_f = _make_box_mesh_mm(100.0, 100.0, 100.0)
-        rgb, masks, extents_m, diameter_m = render_cad_templates(cube_v, cube_f, num_views=42, image_size=128)
+        rgb, masks, extents_m, diameter_m = render_cad_templates(
+            cube_v, cube_f, num_views=42, num_inplane_rotations=1, image_size=128
+        )
         self.assertEqual(rgb.shape, (42, 128, 128, 3))
         self.assertEqual(rgb.dtype, np.uint8)
         self.assertEqual(masks.shape, (42, 128, 128))
@@ -278,10 +298,29 @@ class TemplatesTest(unittest.TestCase):
             self.assertGreater(int(rgb[view_idx][masks[view_idx]].mean()), 40)
 
         cyl_v, cyl_f = _make_cylinder_mesh_mm(30.0, 160.0)
-        _, cyl_masks, cyl_ext, cyl_diam = render_cad_templates(cyl_v, cyl_f, num_views=15, image_size=96)
+        _, cyl_masks, cyl_ext, cyl_diam = render_cad_templates(
+            cyl_v, cyl_f, num_views=15, num_inplane_rotations=1, image_size=96
+        )
         self.assertEqual(cyl_masks.shape, (15, 96, 96))
         np.testing.assert_allclose(cyl_ext, [0.06, 0.06, 0.16], atol=2e-3)
         self.assertAlmostEqual(cyl_diam, math.hypot(0.06, 0.16), places=3)
+
+    def test_render_cad_templates_four_way_inplane_roll_default(self) -> None:
+        self.assertEqual(DEFAULT_NUM_INPLANE_ROTATIONS, 4)
+        box_v, box_f = _make_box_mesh_mm(120.0, 60.0, 30.0)
+        rgb, masks, _, _ = render_cad_templates(box_v, box_f, num_views=6, image_size=96)
+        self.assertEqual(rgb.shape, (24, 96, 96, 3))
+        self.assertEqual(masks.shape, (24, 96, 96))
+        base_rgb = rgb[:6]
+        base_masks = masks[:6]
+        for k in (1, 2, 3):
+            np.testing.assert_array_equal(rgb[k * 6 : (k + 1) * 6], np.rot90(base_rgb, k=k, axes=(1, 2)))
+            np.testing.assert_array_equal(
+                masks[k * 6 : (k + 1) * 6], np.rot90(base_masks, k=k, axes=(1, 2))
+            )
+
+        with self.assertRaises(ValueError):
+            render_cad_templates(box_v, box_f, num_views=6, num_inplane_rotations=0, image_size=64)
 
     def test_render_cad_templates_vertex_colors(self) -> None:
         cube_v, cube_f = _make_box_mesh_mm(80.0, 80.0, 80.0)
@@ -299,12 +338,426 @@ class TemplatesTest(unittest.TestCase):
         t0 = time.perf_counter()
         rgb, masks, extents_m, diameter_m = render_cad_templates(verts, faces, num_views=42, image_size=224)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.assertEqual(rgb.shape, (42, 224, 224, 3))
+        self.assertEqual(rgb.shape, (168, 224, 224, 3))
         self.assertTrue(np.all(masks.sum(axis=(1, 2)) > 5000))
         np.testing.assert_allclose(extents_m, [0.1, 0.1, 0.1], atol=2e-3)
         self.assertAlmostEqual(diameter_m, 0.1, places=2)
         # Generous CI guard while validating fast CPU rasterization.
         self.assertLess(elapsed_ms, 2000.0)
+
+    def test_uv_textured_rendering_and_cache_invalidation(self) -> None:
+        # Build a dark box (in mm) with a separate +Z label quad carrying a high-contrast
+        # 2x2 textured pattern (white/red on top half, green/blue on bottom half), stored in
+        # meters in the mocked trimesh scene to also exercise unit normalization.
+        box_v, box_f = _make_box_mesh_mm(100.0, 100.0, 20.0)
+        tex_arr = np.zeros((64, 64, 3), dtype=np.uint8)
+        tex_arr[:32, :32] = [245, 245, 245]  # top-left white (glTF u<0.5, v>0.5)
+        tex_arr[:32, 32:] = [240, 20, 20]    # top-right red (glTF u>0.5, v>0.5)
+        tex_arr[32:, :32] = [20, 235, 20]    # bottom-left green (glTF u<0.5, v<0.5)
+        tex_arr[32:, 32:] = [20, 60, 240]    # bottom-right blue (glTF u>0.5, v<0.5)
+        tex_img = Image.fromarray(tex_arr)
+
+        # Label quad sits slightly above +Z face (z = +10.2 mm -> +0.0102 m).
+        label_v_m = np.array(
+            [
+                [-0.045, -0.045, 0.0102],
+                [0.045, -0.045, 0.0102],
+                [0.045, 0.045, 0.0102],
+                [-0.045, 0.045, 0.0102],
+            ],
+            dtype=np.float32,
+        )
+        label_f = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        label_uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+
+        body_geom = types.SimpleNamespace(
+            vertices=box_v * 1e-3,
+            faces=box_f,
+            visual=types.SimpleNamespace(
+                kind="texture",
+                defined=True,
+                uv=None,
+                material=types.SimpleNamespace(baseColorFactor=np.array([3, 3, 3, 255], dtype=np.uint8)),
+            ),
+        )
+        label_geom = types.SimpleNamespace(
+            vertices=label_v_m,
+            faces=label_f,
+            visual=types.SimpleNamespace(
+                kind="texture",
+                defined=True,
+                uv=label_uv,
+                material=types.SimpleNamespace(baseColorTexture=tex_img, baseColorFactor=None),
+            ),
+        )
+        class _FakeGraph(dict):
+            def __init__(self, mapping: dict) -> None:
+                super().__init__(mapping)
+                self.nodes_geometry = list(mapping.keys())
+
+        fake_scene = types.SimpleNamespace(
+            graph=_FakeGraph(
+                {
+                    "body": (np.eye(4, dtype=np.float64), "body"),
+                    "label": (np.eye(4, dtype=np.float64), "label"),
+                }
+            ),
+            geometry={"body": body_geom, "label": label_geom},
+        )
+        fake_trimesh = types.ModuleType("trimesh")
+        fake_trimesh.load = lambda _path, force="scene": fake_scene  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "textured_part.glb"
+            glb_path.write_bytes(b"glb-payload-v1")
+
+            with mock.patch.dict(sys.modules, {"trimesh": fake_trimesh}):
+                # num_views=1 views directly along +Z looking at the textured label face.
+                rgb, masks, extents_m, _ = render_cad_templates(
+                    box_v,
+                    box_f,
+                    mesh_path=glb_path,
+                    num_views=1,
+                    num_inplane_rotations=1,
+                    image_size=128,
+                )
+
+            np.testing.assert_allclose(extents_m, [0.02, 0.1, 0.1], atol=1e-4)
+            fg = rgb[0][masks[0]]
+            self.assertGreater(int(masks[0].sum()), 2000)
+            # All four textured regions (white, red, green, blue) must appear in the rendered view.
+            white_px = np.count_nonzero((fg[:, 0] > 160) & (fg[:, 1] > 160) & (fg[:, 2] > 160))
+            red_px = np.count_nonzero((fg[:, 0] > 140) & (fg[:, 1] < 60) & (fg[:, 2] < 60))
+            green_px = np.count_nonzero((fg[:, 1] > 140) & (fg[:, 0] < 60) & (fg[:, 2] < 60))
+            blue_px = np.count_nonzero((fg[:, 2] > 140) & (fg[:, 0] < 60) & (fg[:, 1] < 90))
+            self.assertGreater(white_px, 100)
+            self.assertGreater(red_px, 100)
+            self.assertGreater(green_px, 100)
+            self.assertGreater(blue_px, 100)
+
+            # Cache SHA-256 invalidates when mesh_path file bytes or num_inplane_rotations change.
+            sha_v1_r4 = compute_cad_sha256(box_v, box_f, mesh_path=glb_path, num_inplane_rotations=4)
+            sha_v1_r1 = compute_cad_sha256(box_v, box_f, mesh_path=glb_path, num_inplane_rotations=1)
+            sha_no_path = compute_cad_sha256(box_v, box_f, mesh_path=None, num_inplane_rotations=4)
+            self.assertNotEqual(sha_v1_r4, sha_v1_r1)
+            self.assertNotEqual(sha_v1_r4, sha_no_path)
+
+            glb_path.write_bytes(b"glb-payload-v2-different-texture")
+            sha_v2_r4 = compute_cad_sha256(box_v, box_f, mesh_path=glb_path, num_inplane_rotations=4)
+            self.assertNotEqual(sha_v1_r4, sha_v2_r4)
+
+            # Missing mesh_path or absent trimesh falls back cleanly without error.
+            rgb_missing, masks_missing, _, _ = render_cad_templates(
+                box_v,
+                box_f,
+                mesh_path=Path(tmp) / "does_not_exist.glb",
+                num_views=1,
+                num_inplane_rotations=1,
+                image_size=64,
+            )
+            self.assertGreater(int(masks_missing[0].sum()), 200)
+            self.assertGreater(float(rgb_missing[0][masks_missing[0]].mean()), 80.0)
+
+    def test_dark_albedo_luminance_guard_lifts_black_mesh_but_preserves_contrast_label(self) -> None:
+        box_v, box_f = _make_box_mesh_mm(120.0, 80.0, 20.0)
+
+        # 1. Uniformly near-black vertex-colored mesh must be lifted to neutral shaded gray.
+        black_vc = np.full((box_v.shape[0], 3), 6, dtype=np.uint8)
+        rgb_black, masks_black, _, _ = render_cad_templates(
+            box_v, box_f, vertex_colors=black_vc, num_views=6, num_inplane_rotations=1, image_size=96
+        )
+        rgb_gray, _, _, _ = render_cad_templates(
+            box_v, box_f, vertex_colors=None, num_views=6, num_inplane_rotations=1, image_size=96
+        )
+        np.testing.assert_array_equal(rgb_black, rgb_gray)
+        self.assertGreater(float(rgb_black[masks_black].mean()), 90.0)
+
+        # 2. Uniformly dark textured mesh (mirroring ssd_tray.glb: [3,3,3] + [28,28,28] texture)
+        # must also fall back to neutral shaded gray.
+        dark_tex = Image.fromarray(np.full((32, 32, 3), 28, dtype=np.uint8))
+        quad_uv = np.zeros((box_v.shape[0], 2), dtype=np.float32)
+        quad_uv[:, 0] = (box_v[:, 0] - box_v[:, 0].min()) / np.ptp(box_v[:, 0])
+        quad_uv[:, 1] = (box_v[:, 1] - box_v[:, 1].min()) / np.ptp(box_v[:, 1])
+
+        class _FakeGraph(dict):
+            def __init__(self, mapping: dict) -> None:
+                super().__init__(mapping)
+                self.nodes_geometry = list(mapping.keys())
+
+        dark_geom = types.SimpleNamespace(
+            vertices=box_v * 1e-3,
+            faces=box_f,
+            visual=types.SimpleNamespace(
+                kind="texture",
+                defined=True,
+                uv=quad_uv,
+                material=types.SimpleNamespace(baseColorTexture=dark_tex, baseColorFactor=None),
+            ),
+        )
+        dark_scene = types.SimpleNamespace(
+            graph=_FakeGraph({"tray": (np.eye(4, dtype=np.float64), "tray")}),
+            geometry={"tray": dark_geom},
+        )
+
+        # 3. High-contrast black body + bright white textured label (mirroring ssd.glb)
+        # must preserve its white label and lift dark body slightly via the dark-albedo floor.
+        white_tex = Image.fromarray(np.full((32, 32, 3), 240, dtype=np.uint8))
+        label_v_m = np.array(
+            [
+                [-0.04, -0.025, 0.0102],
+                [0.04, -0.025, 0.0102],
+                [0.04, 0.025, 0.0102],
+                [-0.04, 0.025, 0.0102],
+            ],
+            dtype=np.float32,
+        )
+        label_f = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+        label_uv = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float32)
+        body_geom = types.SimpleNamespace(
+            vertices=box_v * 1e-3,
+            faces=box_f,
+            visual=types.SimpleNamespace(
+                kind="texture",
+                defined=True,
+                uv=None,
+                material=types.SimpleNamespace(baseColorFactor=np.array([2, 2, 2, 255], dtype=np.uint8)),
+            ),
+        )
+        label_geom = types.SimpleNamespace(
+            vertices=label_v_m,
+            faces=label_f,
+            visual=types.SimpleNamespace(
+                kind="texture",
+                defined=True,
+                uv=label_uv,
+                material=types.SimpleNamespace(baseColorTexture=white_tex, baseColorFactor=None),
+            ),
+        )
+        ssd_scene = types.SimpleNamespace(
+            graph=_FakeGraph(
+                {
+                    "body": (np.eye(4, dtype=np.float64), "body"),
+                    "label": (np.eye(4, dtype=np.float64), "label"),
+                }
+            ),
+            geometry={"body": body_geom, "label": label_geom},
+        )
+
+        fake_trimesh = types.ModuleType("trimesh")
+        scenes_by_name = {"tray.glb": dark_scene, "ssd.glb": ssd_scene}
+        fake_trimesh.load = lambda path, force="scene": scenes_by_name[Path(path).name]  # type: ignore[attr-defined]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tray_path = Path(tmp) / "tray.glb"
+            ssd_path = Path(tmp) / "ssd.glb"
+            tray_path.write_bytes(b"tray")
+            ssd_path.write_bytes(b"ssd")
+
+            with mock.patch.dict(sys.modules, {"trimesh": fake_trimesh}):
+                rgb_tray, masks_tray, _, _ = render_cad_templates(
+                    box_v, box_f, mesh_path=tray_path, num_views=6, num_inplane_rotations=1, image_size=96
+                )
+                rgb_ssd, masks_ssd, _, _ = render_cad_templates(
+                    box_v, box_f, mesh_path=ssd_path, num_views=1, num_inplane_rotations=1, image_size=128
+                )
+
+            # Dark tray lifted to neutral shaded gray (not pitch black).
+            self.assertGreater(float(rgb_tray[masks_tray].mean()), 90.0)
+            # High-contrast SSD preserves bright white label and shaded dark body (not [0,0,0]).
+            fg_ssd = rgb_ssd[0][masks_ssd[0]].mean(axis=1)
+            self.assertGreater(float(np.percentile(fg_ssd, 95)), 160.0)
+            self.assertLess(float(np.percentile(fg_ssd, 10)), 50.0)
+            self.assertGreater(float(np.percentile(fg_ssd, 10)), 8.0)
+
+    def test_gltf_none_base_color_defaults_white_and_untextured_pbr_guard(self) -> None:
+        box_v, box_f = _make_box_mesh_mm(100.0, 60.0, 40.0)
+
+        class _FakeGraph(dict):
+            def __init__(self, mapping: dict) -> None:
+                super().__init__(mapping)
+                self.nodes_geometry = list(mapping.keys())
+
+        def _make_pbr_scene(bcf: np.ndarray | None, main_color: np.ndarray | None = None) -> object:
+            mat = types.SimpleNamespace(
+                baseColorFactor=bcf,
+                baseColorTexture=None,
+                main_color=main_color,
+            )
+            geom = types.SimpleNamespace(
+                vertices=box_v * 1e-3,
+                faces=box_f,
+                visual=types.SimpleNamespace(kind="texture", defined=True, uv=None, material=mat),
+            )
+            return types.SimpleNamespace(
+                graph=_FakeGraph({"part": (np.eye(4, dtype=np.float64), "part")}),
+                geometry={"part": geom},
+            )
+
+        scenes = {
+            "white_omitted_bcf.glb": _make_pbr_scene(
+                None, main_color=np.array([102, 102, 102, 255], dtype=np.uint8)
+            ),
+            "mid_dark_alu.glb": _make_pbr_scene(np.array([98, 98, 98, 255], dtype=np.uint8)),
+            "dark_gray.glb": _make_pbr_scene(np.array([51, 51, 51, 255], dtype=np.uint8)),
+            "bright_white.glb": _make_pbr_scene(np.array([214, 214, 214, 255], dtype=np.uint8)),
+            "chromatic_copper.glb": _make_pbr_scene(np.array([200, 90, 40, 255], dtype=np.uint8)),
+        }
+        fake_trimesh = types.ModuleType("trimesh")
+        fake_trimesh.load = lambda path, force="scene": scenes[Path(path).name]  # type: ignore[attr-defined]
+
+        rgb_gray, masks_gray, _, _ = render_cad_templates(
+            box_v, box_f, num_views=6, num_inplane_rotations=1, image_size=96
+        )
+        gray_mean = float(rgb_gray[masks_gray].mean())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paths: dict[str, Path] = {}
+            for name in scenes:
+                p = Path(tmp) / name
+                p.write_bytes(name.encode("ascii"))
+                paths[name] = p
+
+            with mock.patch.dict(sys.modules, {"trimesh": fake_trimesh}):
+                rgb_omitted, masks_omitted, _, _ = render_cad_templates(
+                    box_v,
+                    box_f,
+                    mesh_path=paths["white_omitted_bcf.glb"],
+                    num_views=6,
+                    num_inplane_rotations=1,
+                    image_size=96,
+                )
+                rgb_alu, _, _, _ = render_cad_templates(
+                    box_v,
+                    box_f,
+                    mesh_path=paths["mid_dark_alu.glb"],
+                    num_views=6,
+                    num_inplane_rotations=1,
+                    image_size=96,
+                )
+                rgb_dark, _, _, _ = render_cad_templates(
+                    box_v,
+                    box_f,
+                    mesh_path=paths["dark_gray.glb"],
+                    num_views=6,
+                    num_inplane_rotations=1,
+                    image_size=96,
+                )
+                rgb_white, masks_white, _, _ = render_cad_templates(
+                    box_v,
+                    box_f,
+                    mesh_path=paths["bright_white.glb"],
+                    num_views=6,
+                    num_inplane_rotations=1,
+                    image_size=96,
+                )
+                rgb_copper, masks_copper, _, _ = render_cad_templates(
+                    box_v,
+                    box_f,
+                    mesh_path=paths["chromatic_copper.glb"],
+                    num_views=6,
+                    num_inplane_rotations=1,
+                    image_size=96,
+                )
+
+        # 1. glTF baseColorFactor=None defaults to white [255, 255, 255], never charcoal [102].
+        omitted_mean = float(rgb_omitted[masks_omitted].mean())
+        self.assertGreater(omitted_mean, gray_mean + 20.0)
+        self.assertGreater(omitted_mean, 175.0)
+        # 2. Untextured mid-dark metallic PBR (bcf=[98] and bcf=[51]) falls back to neutral gray.
+        np.testing.assert_array_equal(rgb_alu, rgb_gray)
+        np.testing.assert_array_equal(rgb_dark, rgb_gray)
+        # 3. Untextured bright white (bcf=[214]) is preserved (brighter than default [205]).
+        self.assertGreater(float(rgb_white[masks_white].mean()), gray_mean + 2.0)
+        # 4. Untextured chromatic PBR is preserved.
+        fg_copper = rgb_copper[masks_copper]
+        self.assertGreater(float(fg_copper[:, 0].mean()), float(fg_copper[:, 2].mean()) * 3.0)
+
+    def test_template_bank_v3_metadata_fields_and_legacy_cache_rejection(self) -> None:
+        self.assertEqual(TEMPLATE_CACHE_VERSION, b"cad_template_bank_v3")
+        box_v, box_f = _make_box_mesh_mm(160.0, 80.0, 20.0)
+        calls = 0
+
+        def counting_encoder(crops: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            nonlocal calls
+            calls += 1
+            return _deterministic_crop_encoder(crops)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "tpl_cache"
+            bank1 = build_or_load_template_bank(
+                "slab",
+                box_v,
+                box_f,
+                counting_encoder,
+                cache_dir=cache_dir,
+                num_views=12,
+                num_inplane_rotations=4,
+                patch_grid=16,
+            )
+            self.assertEqual(calls, 1)
+            self.assertEqual(bank1.num_inplane_rotations, 4)
+            assert bank1.template_aspect_ratios is not None
+            assert bank1.template_fill_ratios is not None
+            assert bank1.template_proj_extents_m is not None
+            self.assertEqual(bank1.template_aspect_ratios.shape, (48,))
+            self.assertEqual(bank1.template_fill_ratios.shape, (48,))
+            self.assertEqual(bank1.template_proj_extents_m.shape, (48, 2))
+            self.assertTrue(np.all((bank1.template_aspect_ratios > 0.0) & (bank1.template_aspect_ratios <= 1.0)))
+            self.assertTrue(np.all((bank1.template_fill_ratios > 0.0) & (bank1.template_fill_ratios <= 1.0)))
+            # Ascending (min_span_m, max_span_m) and identical across all 4 in-plane rolls.
+            self.assertTrue(
+                np.all(bank1.template_proj_extents_m[:, 0] <= bank1.template_proj_extents_m[:, 1] + 1e-6)
+            )
+            for roll in range(1, 4):
+                np.testing.assert_allclose(
+                    bank1.template_proj_extents_m[roll * 12 : (roll + 1) * 12],
+                    bank1.template_proj_extents_m[:12],
+                    atol=1e-6,
+                )
+                np.testing.assert_allclose(
+                    bank1.template_aspect_ratios[roll * 12 : (roll + 1) * 12],
+                    bank1.template_aspect_ratios[:12],
+                    atol=1e-3,
+                )
+
+            # Warm reload preserves every v3 metadata array without invoking encoder.
+            bank2 = build_or_load_template_bank(
+                "slab",
+                box_v,
+                box_f,
+                counting_encoder,
+                cache_dir=cache_dir,
+                num_views=12,
+                num_inplane_rotations=4,
+                patch_grid=16,
+            )
+            self.assertEqual(calls, 1)
+            self.assertEqual(bank2.num_inplane_rotations, 4)
+            np.testing.assert_allclose(bank2.template_aspect_ratios, bank1.template_aspect_ratios)
+            np.testing.assert_allclose(bank2.template_fill_ratios, bank1.template_fill_ratios)
+            np.testing.assert_allclose(bank2.template_proj_extents_m, bank1.template_proj_extents_m)
+
+            # Legacy v2 cache (missing v3 metadata keys even with matching SHA) is cleanly rejected.
+            legacy_npz = Path(tmp) / "legacy_v2.npz"
+            np.savez_compressed(
+                legacy_npz,
+                cad_sha256=np.array(bank1.cad_sha256),
+                cls_tokens=bank1.cls_tokens,
+                patch_tokens=bank1.patch_tokens,
+                patch_fg_masks=bank1.patch_fg_masks,
+                extents_m=bank1.extents_m,
+                diameter_m=np.array(bank1.diameter_m, dtype=np.float64),
+                template_areas=bank1.template_areas,
+            )
+            self.assertIsNone(
+                _try_load_cached_bank(
+                    legacy_npz,
+                    bank1.cad_sha256,
+                    num_views=48,
+                    num_inplane_rotations=4,
+                    patch_grid=16,
+                )
+            )
 
     def test_build_or_load_template_bank_cache_and_batching(self) -> None:
         cube_v, cube_f = _make_box_mesh_mm(100.0, 80.0, 60.0)
@@ -322,16 +775,16 @@ class TemplatesTest(unittest.TestCase):
                 cube_f,
                 tracked_encoder,
                 cache_dir=cache_dir,
-                num_views=70,
+                num_views=20,
                 patch_grid=16,
             )
-            # 70 views must be chunked into <=64 batches (64 + 6).
-            self.assertEqual(seen_batches, [64, 6])
+            # 20 views * 4 in-plane rolls = 80 templates chunked into <=64 batches (64 + 16).
+            self.assertEqual(seen_batches, [64, 16])
             self.assertIsInstance(bank1, CadTemplateBank)
-            self.assertEqual(bank1.cls_tokens.shape, (70, 16))
-            self.assertEqual(bank1.patch_tokens.shape, (70, 256, 16))
-            self.assertEqual(bank1.patch_fg_masks.shape, (70, 256))
-            self.assertEqual(bank1.template_areas.shape, (70,))
+            self.assertEqual(bank1.cls_tokens.shape, (80, 16))
+            self.assertEqual(bank1.patch_tokens.shape, (80, 256, 16))
+            self.assertEqual(bank1.patch_fg_masks.shape, (80, 256))
+            self.assertEqual(bank1.template_areas.shape, (80,))
             np.testing.assert_allclose(np.linalg.norm(bank1.cls_tokens, axis=1), 1.0, atol=1e-5)
 
             # Second call with same geometry hits disk cache without calling encoder.
@@ -342,7 +795,7 @@ class TemplatesTest(unittest.TestCase):
                 cube_f,
                 tracked_encoder,
                 cache_dir=cache_dir,
-                num_views=70,
+                num_views=20,
                 patch_grid=16,
             )
             self.assertEqual(seen_batches, [])
@@ -357,11 +810,11 @@ class TemplatesTest(unittest.TestCase):
                 cube_f,
                 tracked_encoder,
                 cache_dir=cache_dir,
-                num_views=70,
+                num_views=20,
                 patch_grid=16,
             )
             self.assertNotEqual(bank3.cad_sha256, bank1.cad_sha256)
-            self.assertEqual(seen_batches, [64, 6])
+            self.assertEqual(seen_batches, [64, 16])
 
             # Corrupt cache file is gracefully ignored and rebuilt.
             for npz_file in cache_dir.glob("*.npz"):
@@ -373,10 +826,10 @@ class TemplatesTest(unittest.TestCase):
                 cube_f,
                 tracked_encoder,
                 cache_dir=cache_dir,
-                num_views=70,
+                num_views=20,
                 patch_grid=16,
             )
-            self.assertEqual(seen_batches, [64, 6])
+            self.assertEqual(seen_batches, [64, 16])
             self.assertEqual(bank4.cad_sha256, bank1.cad_sha256)
 
     def test_ensure_rgb_uint8_validates_and_converts(self) -> None:
@@ -573,7 +1026,7 @@ class TemplatesTest(unittest.TestCase):
                         cache_dir=ro_dir,
                         num_views=6,
                     )
-                self.assertEqual(bank.cls_tokens.shape, (6, 16))
+                self.assertEqual(bank.cls_tokens.shape, (24, 16))
                 self.assertEqual(list(ro_dir.glob("*.npz")), [])
             finally:
                 os.chmod(ro_dir, stat.S_IRWXU)
@@ -821,6 +1274,172 @@ class AmgTest(unittest.TestCase):
         self.assertEqual(proposals.boxes_xyxy.shape, (0, 4))
         self.assertEqual(proposals.iou_scores.shape, (0,))
         self.assertEqual(proposals.stability_scores.shape, (0,))
+
+    def test_consensus_rescue_recovers_repeated_low_contrast_mask_and_rejects_noise(self) -> None:
+        self.assertEqual(DEFAULT_CONSENSUS_MIN_HITS, 6)
+        self.assertAlmostEqual(DEFAULT_CONSENSUS_IOU_FLOOR, 0.52)
+        self.assertAlmostEqual(DEFAULT_CONSENSUS_MAX_AREA_FRAC, 0.75)
+        self.assertEqual(DEFAULT_CONSENSUS_MAX_MASKS, 8)
+        img_h, img_w = 128, 128
+
+        def consensus_decoder(
+            point_coords: np.ndarray,
+            point_labels: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            del point_labels
+            bsz = point_coords.shape[0]
+            logits = np.full((bsz, 3, 64, 64), -3.0, dtype=np.float32)
+            ious = np.full((bsz, 3), 0.01, dtype=np.float32)
+
+            for i in range(bsz):
+                px = float(point_coords[i, 0, 0])
+                py = float(point_coords[i, 0, 1])
+
+                # Channel 0: repeated large low-contrast container mask (y=8..44, x=8..44, ~31.6% area)
+                # emitted by 9 >= 6 distinct grid points with shallow logits (core 1.2, border 0.4 ->
+                # stability ~0.28 < 0.65) and low pred_iou (0.05..0.35 < 0.60).
+                if px < 700.0 and py < 700.0:
+                    jitter = i % 2
+                    logits[i, 0, 8 + jitter : 44, 8 : 44 - jitter] = 0.4
+                    logits[i, 0, 14:38, 14:38] = 1.2
+                    ious[i, 0] = 0.05 + 0.03 * (i % 6)
+
+                # Channel 1: large (~82% > 75%) table/plate background mask -> MUST NOT rescue.
+                logits[i, 1, 3:61, 3:61] = 1.5
+                ious[i, 1] = 0.35
+
+                # Channel 2: standard high-confidence small mask in bottom-right -> standard pass.
+                if px > 700.0 and py > 700.0:
+                    logits[i, 2, 46:58, 46:58] = 5.0
+                    ious[i, 2] = 0.91
+
+            # Inject a single-hit noisy large mask (only 1 grid point!) -> MUST NOT rescue.
+            if bsz > 0 and float(point_coords[0, 0, 0]) < 200.0 and float(point_coords[0, 0, 1]) < 200.0:
+                logits[0, 2, 4:32, 34:60] = 1.3
+                ious[0, 2] = 0.45
+
+            return logits, ious
+
+        proposals = generate_scene_proposals(
+            consensus_decoder,
+            image_height=img_h,
+            image_width=img_w,
+            encoder_size=1024,
+            grid_size=4,
+            batch_size=16,
+            pred_iou_thresh=0.6,
+            stability_thresh=0.65,
+            nms_iou_thresh=0.7,
+            min_mask_pixels=64,
+        )
+
+        # Expect exactly 2 masks: 1 standard high-IoU small mask + 1 rescued consensus container mask.
+        # Full-frame (>90%) mask and single-hit noisy mask must both be excluded.
+        self.assertEqual(proposals.masks.shape, (2, img_h, img_w))
+        areas = proposals.masks.sum(axis=(1, 2))
+        large_idx = int(np.argmax(areas))
+        small_idx = 1 - large_idx
+
+        # Standard small mask keeps its ~0.91 pred_iou.
+        self.assertAlmostEqual(float(proposals.iou_scores[small_idx]), 0.91, places=3)
+        # Rescued large mask receives calibrated iou_prior >= DEFAULT_CONSENSUS_IOU_FLOOR (0.65)
+        # and accurately covers the expected container footprint (~31% of 128x128).
+        self.assertGreaterEqual(
+            float(proposals.iou_scores[large_idx]), float(np.float32(DEFAULT_CONSENSUS_IOU_FLOOR))
+        )
+        area_frac = float(areas[large_idx]) / float(img_h * img_w)
+        self.assertGreater(area_frac, 0.25)
+        self.assertLess(area_frac, 0.40)
+
+        # Disabling consensus rescue (consensus_min_hits=0) leaves only the 1 standard mask.
+        proposals_no_cons = generate_scene_proposals(
+            consensus_decoder,
+            image_height=img_h,
+            image_width=img_w,
+            encoder_size=1024,
+            grid_size=4,
+            batch_size=16,
+            pred_iou_thresh=0.6,
+            stability_thresh=0.65,
+            consensus_min_hits=0,
+        )
+        self.assertEqual(proposals_no_cons.masks.shape, (1, img_h, img_w))
+        self.assertAlmostEqual(float(proposals_no_cons.iou_scores[0]), 0.91, places=3)
+
+    def test_consensus_rescue_requires_distinct_grid_points(self) -> None:
+        # 1 point emitting the same large mask on all 3 channels (3 masks, only 1 distinct point)
+        # must NOT meet consensus_min_hits=2.
+        def same_point_multi_channel_decoder(
+            point_coords: np.ndarray,
+            point_labels: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            del point_labels
+            bsz = point_coords.shape[0]
+            logits = np.full((bsz, 3, 64, 64), -3.0, dtype=np.float32)
+            ious = np.full((bsz, 3), 0.01, dtype=np.float32)
+            logits[0, :, 12:44, 12:44] = 1.2
+            ious[0, :] = 0.25
+            return logits, ious
+
+        proposals = generate_scene_proposals(
+            same_point_multi_channel_decoder,
+            image_height=64,
+            image_width=64,
+            grid_size=2,
+            batch_size=4,
+            consensus_min_hits=2,
+        )
+        self.assertEqual(proposals.masks.shape, (0, 64, 64))
+
+    def test_consensus_rescue_hit_count_aware_iou_prior_scaling(self) -> None:
+        # 8x8 = 64 grid points:
+        # - Mask A (top-left quadrant): emitted by exactly 6 distinct points (consensus_min_hits) -> floor 0.52.
+        # - Mask B (top-right quadrant): emitted by 15 distinct points (min_hits + 9, half ramp) -> ~0.66.
+        # - Mask C (bottom half): emitted by 30 distinct points (>= min_hits + 18) -> ceil 0.80.
+        point_counter = 0
+
+        def hit_scaling_decoder(
+            point_coords: np.ndarray,
+            point_labels: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            nonlocal point_counter
+            del point_labels
+            bsz = point_coords.shape[0]
+            logits = np.full((bsz, 3, 64, 64), -3.0, dtype=np.float32)
+            ious = np.full((bsz, 3), 0.01, dtype=np.float32)
+
+            for i in range(bsz):
+                gid = point_counter
+                point_counter += 1
+                if gid < 6:
+                    logits[i, 0, 2:24, 2:24] = 1.2
+                    ious[i, 0] = 0.20
+                elif gid < 21:
+                    logits[i, 1, 2:24, 36:58] = 1.2
+                    ious[i, 1] = 0.20
+                elif gid < 51:
+                    logits[i, 2, 34:60, 12:52] = 1.2
+                    ious[i, 2] = 0.20
+
+            return logits, ious
+
+        proposals = generate_scene_proposals(
+            hit_scaling_decoder,
+            image_height=64,
+            image_width=64,
+            grid_size=8,
+            batch_size=32,
+            pred_iou_thresh=0.6,
+            stability_thresh=0.65,
+        )
+        self.assertEqual(proposals.masks.shape, (3, 64, 64))
+        # Ordered descending by rescued iou_prior: Mask C (0.80) > Mask B (0.66) > Mask A (0.52).
+        self.assertAlmostEqual(float(proposals.iou_scores[0]), 0.80, places=4)
+        self.assertAlmostEqual(float(proposals.iou_scores[1]), 0.66, places=4)
+        self.assertAlmostEqual(float(proposals.iou_scores[2]), 0.52, places=4)
+        self.assertTrue(bool(proposals.masks[0, 45, 30]))
+        self.assertTrue(bool(proposals.masks[1, 10, 45]))
+        self.assertTrue(bool(proposals.masks[2, 10, 10]))
 
 
 class ScoringTest(unittest.TestCase):
@@ -1219,6 +1838,275 @@ class ScoringTest(unittest.TestCase):
             ),
             0.0,
         )
+
+    def test_roll_max_pooling_selects_distinct_base_viewpoints(self) -> None:
+        # 6 base 3D viewpoints x 4 in-plane rolls = 24 templates.
+        # Base view 0 has ALL 4 rolled copies matching feature e0; base views 1..5 match feature e1
+        # only at roll=2 (and orthogonal at other rolls).
+        num_base = 6
+        num_rolls = 4
+        total_v = num_base * num_rolls
+        dim = 8
+        num_patches = 16
+
+        tmpl_cls = np.zeros((total_v, dim), dtype=np.float32)
+        tmpl_patches = np.zeros((total_v, num_patches, dim), dtype=np.float32)
+        tmpl_fg = np.ones((total_v, num_patches), dtype=bool)
+        for r in range(num_rolls):
+            # Base view 0: all 4 rolls match e0.
+            tmpl_cls[r * num_base + 0, 0] = 1.0
+            tmpl_patches[r * num_base + 0, :, 0] = 1.0
+            for b in range(1, num_base):
+                if r == 2:
+                    # Winning roll=2 matches e1 cleanly at cos ~ 0.85 (with orthogonal residual).
+                    tmpl_cls[r * num_base + b, 1] = 0.85
+                    tmpl_cls[r * num_base + b, 2] = math.sqrt(1.0 - 0.85**2)
+                    tmpl_patches[r * num_base + b, :, 1] = 1.0
+                else:
+                    # Non-winning rolls are orthogonal so we verify the winning roll index is routed to S_app.
+                    tmpl_cls[r * num_base + b, 3] = 1.0
+                    tmpl_patches[r * num_base + b, :, 3] = 1.0
+
+        bank = CadTemplateBank(
+            cad_sha256="roll_test",
+            cls_tokens=tmpl_cls,
+            patch_tokens=tmpl_patches,
+            patch_fg_masks=tmpl_fg,
+            extents_m=np.array([0.05, 0.05, 0.15], dtype=np.float32),
+            diameter_m=0.16,
+            template_areas=np.full((total_v,), 0.25, dtype=np.float32),
+            template_aspect_ratios=np.full((total_v,), 1.0, dtype=np.float32),
+            template_fill_ratios=np.full((total_v,), 1.0, dtype=np.float32),
+            template_proj_extents_m=np.tile(np.array([[0.05, 0.15]], dtype=np.float32), (total_v, 1)),
+            num_inplane_rotations=num_rolls,
+        )
+
+        # Two identical square masks: Proposal 0 encodes as e0 (matches 1 base view x 4 rolls),
+        # Proposal 1 encodes as e1 (matches 5 distinct base views at roll=2).
+        m0 = np.zeros((64, 64), dtype=bool)
+        m0[10:30, 10:30] = True
+        m1 = np.zeros((64, 64), dtype=bool)
+        m1[10:30, 34:54] = True
+        rgb = np.zeros((64, 64, 3), dtype=np.uint8)
+        rgb[m0] = [255, 0, 0]
+        rgb[m1] = [0, 255, 0]
+        proposals = SceneProposals(
+            masks=np.stack([m0, m1], axis=0),
+            boxes_xyxy=np.array([[10, 10, 30, 30], [34, 10, 54, 30]], dtype=np.float32),
+            iou_scores=np.array([0.90, 0.90], dtype=np.float32),
+            stability_scores=np.array([0.90, 0.90], dtype=np.float32),
+        )
+
+        def fake_encoder(crops: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            cls_out = np.zeros((crops.shape[0], dim), dtype=np.float32)
+            patch_out = np.zeros((crops.shape[0], num_patches, dim), dtype=np.float32)
+            for idx in range(crops.shape[0]):
+                if float(crops[idx, 0].mean()) > float(crops[idx, 1].mean()):
+                    cls_out[idx, 0] = 1.0
+                    patch_out[idx, :, 0] = 1.0
+                else:
+                    cls_out[idx, 1] = 1.0
+                    patch_out[idx, :, 1] = 1.0
+            return cls_out, patch_out
+
+        _, scores, masks = score_proposals_for_cad(
+            proposals,
+            rgb,
+            bank,
+            fake_encoder,
+            confidence_threshold=0.0,
+            top_k=2,
+        )
+        self.assertEqual(scores.shape, (2,))
+        # Proposal 1 (5 distinct base views @ 0.85 + roll=2 patch match @ 1.0) must clearly beat
+        # Proposal 0 (4 rolled copies of 1 base view -> only 1/5 distinct views = S_sem 0.20).
+        self.assertTrue(np.array_equal(masks[0], m1))
+        self.assertGreater(float(scores[0]), float(scores[1]) + 0.20)
+        # Proposal 1 must also achieve high total score (confirming roll=2 patch match was used).
+        self.assertGreater(float(scores[0]), 0.85)
+
+    def test_view_coupled_2d_shape_and_3d_geo_penalize_mismatched_rib_and_sliver(self) -> None:
+        # 1. Direct check: a thin rib [7.9, 16.6, 69.7]mm matched to top-down SSD views
+        # ([70, 100]mm) must get low view-coupled S_geo (not 0.884 from orthogonal edge plane).
+        rib_obs = np.array([0.0079, 0.0166, 0.0697], dtype=np.float64)
+        top_views_proj = np.array([[0.070, 0.100], [0.068, 0.099]], dtype=np.float32)
+        ssd_obs = np.array([0.007, 0.070, 0.100], dtype=np.float64)
+        rib_geo = _view_coupled_geometric_consistency_score(rib_obs, top_views_proj)
+        ssd_geo = _view_coupled_geometric_consistency_score(ssd_obs, top_views_proj)
+        self.assertLess(rib_geo, 0.25)
+        self.assertGreater(ssd_geo, 0.95)
+
+        # 2. End-to-end RGB-D & RGB-only scoring: SSD-like object (100x70x7mm) with 5 top views
+        # (area=0.35, ar=0.70, proj=[0.07, 0.10]) and 1 razor-thin edge sliver (area=0.05, ar=0.10,
+        # proj=[0.007, 0.07]).
+        dim = 8
+        num_patches = 16
+        tmpl_cls = np.zeros((6, dim), dtype=np.float32)
+        tmpl_cls[:5, 0] = 1.0  # Top views -> feature e0
+        tmpl_cls[5, 1] = 1.0   # Edge sliver -> feature e1
+        tmpl_patches = np.zeros((6, num_patches, dim), dtype=np.float32)
+        tmpl_patches[:5, :, 0] = 1.0
+        tmpl_patches[5, :, 1] = 1.0
+        tmpl_fg = np.ones((6, num_patches), dtype=bool)
+        tmpl_areas = np.array([0.35, 0.35, 0.35, 0.35, 0.35, 0.05], dtype=np.float32)
+        tmpl_ar = np.array([0.70, 0.70, 0.70, 0.70, 0.70, 0.10], dtype=np.float32)
+        tmpl_fill = np.ones((6,), dtype=np.float32)
+        tmpl_proj = np.array(
+            [
+                [0.070, 0.100],
+                [0.070, 0.100],
+                [0.070, 0.100],
+                [0.070, 0.100],
+                [0.070, 0.100],
+                [0.007, 0.070],
+            ],
+            dtype=np.float32,
+        )
+        bank = CadTemplateBank(
+            cad_sha256="view_coupled_test",
+            cls_tokens=tmpl_cls,
+            patch_tokens=tmpl_patches,
+            patch_fg_masks=tmpl_fg,
+            extents_m=np.array([0.007, 0.070, 0.100], dtype=np.float32),
+            diameter_m=math.sqrt(0.007**2 + 0.070**2 + 0.100**2),
+            template_areas=tmpl_areas,
+            template_aspect_ratios=tmpl_ar,
+            template_fill_ratios=tmpl_fill,
+            template_proj_extents_m=tmpl_proj,
+            num_inplane_rotations=1,
+        )
+
+        # Scene at z=1.0m, f=500px -> 1px = 2mm.
+        # m_ssd: 50x35 px -> 100x70 mm, ar=0.70 (true top-down SSD, matches e0).
+        # m_rib: 35x8 px -> 70x16 mm, ar=0.23 (thin rib spuriously matching top-down e0).
+        # m_sliver: 35x4 px -> 70x8 mm, ar=0.11 (thin border strip matching edge sliver e1).
+        scene_h, scene_w = 200, 240
+        k_mat = np.array([[500.0, 0.0, 120.0], [0.0, 500.0, 100.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+        depth_m = np.full((scene_h, scene_w), 1.0, dtype=np.float32)
+        rgb = np.zeros((scene_h, scene_w, 3), dtype=np.uint8)
+
+        m_ssd = np.zeros((scene_h, scene_w), dtype=bool)
+        m_ssd[60:95, 40:90] = True
+        rgb[m_ssd] = [240, 20, 20]
+
+        m_rib = np.zeros((scene_h, scene_w), dtype=bool)
+        m_rib[120:128, 40:75] = True
+        rgb[m_rib] = [240, 20, 20]
+
+        m_sliver = np.zeros((scene_h, scene_w), dtype=bool)
+        m_sliver[60:95, 160:164] = True
+        rgb[m_sliver] = [20, 20, 240]
+
+        def _box(m: np.ndarray) -> np.ndarray:
+            ys, xs = np.nonzero(m)
+            return np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], dtype=np.float32)
+
+        proposals = SceneProposals(
+            masks=np.stack([m_rib, m_sliver, m_ssd], axis=0),
+            boxes_xyxy=np.stack([_box(m_rib), _box(m_sliver), _box(m_ssd)], axis=0),
+            iou_scores=np.array([0.90, 0.90, 0.90], dtype=np.float32),
+            stability_scores=np.array([0.90, 0.90, 0.90], dtype=np.float32),
+        )
+
+        def color_encoder(crops: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            cls_out = np.zeros((crops.shape[0], dim), dtype=np.float32)
+            patch_out = np.zeros((crops.shape[0], num_patches, dim), dtype=np.float32)
+            for idx in range(crops.shape[0]):
+                if float(crops[idx, 0].mean()) > float(crops[idx, 2].mean()):
+                    cls_out[idx, 0] = 1.0
+                    patch_out[idx, :, 0] = 1.0
+                else:
+                    cls_out[idx, 1] = 1.0
+                    patch_out[idx, :, 1] = 1.0
+            return cls_out, patch_out
+
+        # RGB-D: true top-down SSD must rank #1 over both the thin rib and razor-thin sliver.
+        _, scores_rgbd, masks_rgbd = score_proposals_for_cad(
+            proposals,
+            rgb,
+            bank,
+            color_encoder,
+            depth_m=depth_m,
+            camera_matrix=k_mat,
+            confidence_threshold=0.0,
+            top_k=3,
+        )
+        self.assertEqual(scores_rgbd.shape, (3,))
+        self.assertTrue(np.array_equal(masks_rgbd[0], m_ssd))
+        self.assertGreater(float(scores_rgbd[0]), float(scores_rgbd[1]) + 0.15)
+
+        # RGB-only: true SSD must still rank #1 over both rib (2D shape mismatch) and sliver (vis damping).
+        _, scores_rgb, masks_rgb = score_proposals_for_cad(
+            proposals,
+            rgb,
+            bank,
+            color_encoder,
+            confidence_threshold=0.0,
+            top_k=3,
+        )
+        self.assertEqual(scores_rgb.shape, (3,))
+        self.assertTrue(np.array_equal(masks_rgb[0], m_ssd))
+        self.assertGreater(float(scores_rgb[0]), float(scores_rgb[1]) + 0.15)
+
+        # Border-clipped mask relaxes 2D shape penalty vs identical-aspect interior mask.
+        m_border_rib = np.zeros((scene_h, scene_w), dtype=bool)
+        m_border_rib[0:8, 40:75] = True  # Touches y=0 border
+        rgb_clip = rgb.copy()
+        rgb_clip[m_border_rib] = [240, 20, 20]
+        score_interior = score_single_mask_for_cad(
+            m_rib, _box(m_rib), 0.90, rgb_clip, bank, color_encoder
+        )
+        score_border = score_single_mask_for_cad(
+            m_border_rib, _box(m_border_rib), 0.90, rgb_clip, bank, color_encoder
+        )
+        self.assertGreater(score_border, score_interior)
+
+    def test_trimmed_patch_matching_tolerates_30_percent_occlusion(self) -> None:
+        dim = 8
+        num_patches = 24
+        tmpl_patches = np.zeros((1, num_patches, dim), dtype=np.float32)
+        tmpl_fg = np.zeros((1, num_patches), dtype=bool)
+        # 20 distinct foreground patches on the template (e0..e3 repeated cleanly).
+        tmpl_fg[0, :20] = True
+        tmpl_patches[0, :20, 0] = 1.0
+
+        # Proposal A: 14/20 patches (70%) match e0 identically, 6/20 (30%) are occluded (orthogonal e1).
+        prop_30_occ = np.zeros((1, num_patches, dim), dtype=np.float32)
+        prop_30_occ[0, :14, 0] = 1.0
+        prop_30_occ[0, 14:20, 1] = 1.0
+        prop_fg = tmpl_fg.copy()
+
+        # Make template patches have 6 distinct occluded patches too (e2 on template, e1 on proposal)
+        # so both p2t and t2p have 30% zero-similarity entries.
+        tmpl_patches[0, 14:20, 0] = 0.0
+        tmpl_patches[0, 14:20, 2] = 1.0
+
+        top_views = np.zeros((1, 1), dtype=np.int64)
+        s_app_30 = _compute_appearance_scores(prop_30_occ, prop_fg, tmpl_patches, tmpl_fg, top_views)
+        # Top-70% trimmed mean drops the 30% occluded patches -> stays ~1.0.
+        self.assertGreater(float(s_app_30[0]), 0.99)
+
+        # Proposal B: 50% occluded (10/20 matching, 10/20 orthogonal) must drop noticeably.
+        prop_50_occ = np.zeros((1, num_patches, dim), dtype=np.float32)
+        prop_50_occ[0, :10, 0] = 1.0
+        prop_50_occ[0, 10:20, 1] = 1.0
+        tmpl_50 = tmpl_patches.copy()
+        tmpl_50[0, 10:20, 0] = 0.0
+        tmpl_50[0, 10:20, 2] = 1.0
+        s_app_50 = _compute_appearance_scores(prop_50_occ, prop_fg, tmpl_50, tmpl_fg, top_views)
+        self.assertLess(float(s_app_50[0]), 0.75)
+
+        # Small patch count (< 8): uses full mean (4/6 matching -> 2/3).
+        small_fg = np.zeros((1, num_patches), dtype=bool)
+        small_fg[0, :6] = True
+        small_p = np.zeros((1, num_patches, dim), dtype=np.float32)
+        small_p[0, :4, 0] = 1.0
+        small_p[0, 4:6, 1] = 1.0
+        small_t = np.zeros((1, num_patches, dim), dtype=np.float32)
+        small_t[0, :4, 0] = 1.0
+        small_t[0, 4:6, 2] = 1.0
+        s_app_small = _compute_appearance_scores(small_p, small_fg, small_t, small_fg, top_views)
+        self.assertAlmostEqual(float(s_app_small[0]), 4.0 / 6.0, places=5)
 
 
 if __name__ == "__main__":

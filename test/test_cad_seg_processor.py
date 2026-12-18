@@ -39,6 +39,7 @@ from foundationpose_perception_pipeline.inference.engine import PoseEstimator
 from foundationpose_perception_pipeline.inference.models import CAD_SEG_MODELS, SAM3_MODELS
 from foundationpose_perception_pipeline.inference.refine import best_refined_candidate
 from foundationpose_perception_pipeline.inference.trt import DeviceTensor
+from foundationpose_perception_pipeline.pose import PoseRenderer
 
 _PIPELINE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -245,6 +246,8 @@ class CadGuidedTrtProcessorTest(unittest.TestCase):
             CadGuidedTrtProcessor(stability_thresh=-0.1)
         with self.assertRaises(ValueError):
             CadGuidedTrtProcessor(stability_thresh=1.1)
+        with self.assertRaises(ValueError):
+            CadGuidedTrtProcessor(consensus_min_hits=-1)
 
         self.assertEqual(DEFAULT_GRID_SIZE, 24)
         self.assertEqual(DEFAULT_TOP_K, 16)
@@ -421,9 +424,35 @@ class CadGuidedTrtProcessorTest(unittest.TestCase):
             self.assertEqual(proc.descriptor_engine.calls, calls_after_first)
             np.testing.assert_allclose(prompt_state_2["scores"], prompt_state["scores"])
 
-            # Disk template cache file was created.
+            # Disk template cache file was created and preserves v3 view metadata across reload.
             cache_files = list((Path(tmpdir) / "template_cache").glob("*.npz"))
             self.assertEqual(len(cache_files), 1)
+            bank_1 = prompt_state["cad_template_bank"]
+            self.assertEqual(bank_1.num_inplane_rotations, 4)
+            self.assertIsNotNone(bank_1.template_aspect_ratios)
+            self.assertIsNotNone(bank_1.template_fill_ratios)
+            self.assertIsNotNone(bank_1.template_proj_extents_m)
+            assert bank_1.template_aspect_ratios is not None
+            assert bank_1.template_fill_ratios is not None
+            assert bank_1.template_proj_extents_m is not None
+            self.assertEqual(bank_1.template_aspect_ratios.shape, (168,))
+            self.assertEqual(bank_1.template_fill_ratios.shape, (168,))
+            self.assertEqual(bank_1.template_proj_extents_m.shape, (168, 2))
+
+            proc_reload = _make_cad_processor(cache_dir=Path(tmpdir) / "template_cache")
+            reload_state = proc_reload.set_cad_prompt("demo:1", vertices, faces, dict(image_state))
+            self.assertEqual(proc_reload.descriptor_engine.calls, 0)
+            bank_reloaded = reload_state["cad_template_bank"]
+            self.assertEqual(bank_reloaded.num_inplane_rotations, 4)
+            np.testing.assert_allclose(
+                bank_reloaded.template_aspect_ratios, bank_1.template_aspect_ratios
+            )
+            np.testing.assert_allclose(
+                bank_reloaded.template_fill_ratios, bank_1.template_fill_ratios
+            )
+            np.testing.assert_allclose(
+                bank_reloaded.template_proj_extents_m, bank_1.template_proj_extents_m
+            )
 
     def test_add_geometric_prompt_pass2_and_device_tensor_invalidation(self) -> None:
         proc = _make_cad_processor(backend_name="cad_sam21_tiny")
@@ -567,6 +596,25 @@ class CadGuidedTrtProcessorTest(unittest.TestCase):
 
             # With cache_dir=None, nothing was written to disk.
             self.assertEqual(list(Path(tmpdir).glob("*.npz")), [])
+
+            # Passing mesh_path invalidates cache when the referenced CAD file bytes change.
+            cad_file = Path(tmpdir) / "obj.glb"
+            cad_file.write_bytes(b"mesh-v1")
+            calls_before_mesh = proc.descriptor_engine.calls
+            state_5 = proc.set_cad_prompt(
+                "demo:1", verts_b, faces, dict(image_state), mesh_path=cad_file
+            )
+            self.assertGreater(proc.descriptor_engine.calls, calls_before_mesh)
+            self.assertEqual(state_5["cad_template_bank"].cls_tokens.shape[0], 168)
+            sha_mesh_v1 = state_5["cad_template_bank"].cad_sha256
+
+            cad_file.write_bytes(b"mesh-v2")
+            calls_before_mesh_v2 = proc.descriptor_engine.calls
+            state_6 = proc.set_cad_prompt(
+                "demo:1", verts_b, faces, dict(image_state), mesh_path=cad_file
+            )
+            self.assertGreater(proc.descriptor_engine.calls, calls_before_mesh_v2)
+            self.assertNotEqual(state_6["cad_template_bank"].cad_sha256, sha_mesh_v1)
 
     def test_add_geometric_prompt_nan_and_empty_mask_handling(self) -> None:
         height, width = 80, 100
@@ -852,6 +900,60 @@ class DetectFactoryAndPoseEstimatorTest(unittest.TestCase):
             # Pass 2 refinement on the returned base_state works directly.
             refined = proc.add_geometric_prompt([0.5, 0.5, 0.4, 0.4], True, dict(base_state))
             self.assertEqual(refined["masks"].shape, (1, 1, height, width))
+
+    def test_pose_renderer_mesh_path_and_pose_estimator_forwards_mesh_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            renderer = PoseRenderer(root, models_subdir="models_eval")
+            expected_path = root / "ycbv" / "models_eval" / "obj_000007.ply"
+            self.assertEqual(renderer.mesh_path("ycbv", 7), expected_path)
+
+            vertices, faces = _unit_cube_mesh_mm(100.0)
+            captured_calls: list[dict] = []
+
+            class _PathRenderer:
+                def mesh(self, dataset: str, obj_id: int) -> tuple[np.ndarray, np.ndarray]:
+                    return vertices, faces
+
+                def mesh_path(self, dataset: str, obj_id: int) -> Path:
+                    return root / f"{dataset}_{obj_id}.glb"
+
+            class _CadProcSpy:
+                def set_image(self, image, *, depth_m=None, camera_matrix=None):
+                    return {"original_height": 16, "original_width": 16, "backbone_out": {}}
+
+                def set_cad_prompt(
+                    self,
+                    cad_key: str,
+                    verts: np.ndarray,
+                    tris: np.ndarray,
+                    state: dict,
+                    *,
+                    mesh_path: Path | None = None,
+                ) -> dict:
+                    captured_calls.append({"cad_key": cad_key, "mesh_path": mesh_path})
+                    state["boxes"] = np.zeros((0, 4), dtype=np.float32)
+                    state["scores"] = np.zeros((0,), dtype=np.float32)
+                    state["masks"] = np.zeros((0, 1, 16, 16), dtype=bool)
+                    return state
+
+            estimator = PoseEstimator(
+                processor=_CadProcSpy(),
+                pose_registry=SimpleNamespace(close=lambda: None),
+                pose_renderer=_PathRenderer(),
+                dataset_root=root,
+                run_foundationpose_for_proposals=lambda **_: [],
+                apply_sam3_refinement=lambda **kw: (kw["raw_boxes"], kw["raw_masks"], kw["raw_scores"], [], {}, []),
+                select_proposals=lambda **_: ([], [], {}),
+                mark_selected_filter_results=lambda results, kept: [],
+                base_text_state_from_prompt_state=base_text_state_from_prompt_state,
+                no_refinement_policy="none",
+            )
+            state = estimator.begin_scene(np.zeros((16, 16, 3), dtype=np.uint8), (16, 16))
+            estimator.propose("unused", state, target=SimpleNamespace(dataset="sample_ds", obj_id=3))
+            self.assertEqual(len(captured_calls), 1)
+            self.assertEqual(captured_calls[0]["cad_key"], "sample_ds:3")
+            self.assertEqual(captured_calls[0]["mesh_path"], root / "sample_ds_3.glb")
 
     def test_pose_estimator_backward_compat_with_sam3_style_processor(self) -> None:
         calls: dict[str, object] = {}

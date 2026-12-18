@@ -38,6 +38,17 @@ def _set_image_accepts_depth(processor: Any) -> bool:
     return "depth_m" in params and "camera_matrix" in params
 
 
+def _set_cad_prompt_accepts_mesh_path(processor: Any) -> bool:
+    """Return True if ``processor.set_cad_prompt`` accepts a ``mesh_path`` keyword argument."""
+    try:
+        params = inspect.signature(processor.set_cad_prompt).parameters
+    except (TypeError, ValueError):
+        return True
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return True
+    return "mesh_path" in params
+
+
 @dataclass
 class TargetInference:
     """Raw output of one target's inference pass, before anything is scored.
@@ -186,7 +197,15 @@ class PoseEstimator:
         if hasattr(self.processor, "set_cad_prompt") and target is not None:
             vertices, faces = self.pose_renderer.mesh(target.dataset, target.obj_id)
             cad_key = f"{target.dataset}:{target.obj_id}"
-            prompt_state = self.processor.set_cad_prompt(cad_key, vertices, faces, prompt_state)
+            mesh_path: Path | None = None
+            if hasattr(self.pose_renderer, "mesh_path"):
+                mesh_path = self.pose_renderer.mesh_path(target.dataset, target.obj_id)
+            if mesh_path is not None and _set_cad_prompt_accepts_mesh_path(self.processor):
+                prompt_state = self.processor.set_cad_prompt(
+                    cad_key, vertices, faces, prompt_state, mesh_path=mesh_path
+                )
+            else:
+                prompt_state = self.processor.set_cad_prompt(cad_key, vertices, faces, prompt_state)
         else:
             if hasattr(self.processor, "set_cad_prompt") and not hasattr(self.processor, "set_text_prompt"):
                 raise ValueError("CAD-guided segmentation requires target=... in PoseEstimator.propose()")

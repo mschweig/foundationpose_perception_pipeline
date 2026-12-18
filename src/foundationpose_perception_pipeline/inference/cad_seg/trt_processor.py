@@ -15,7 +15,10 @@ import numpy as np
 from PIL import Image
 
 from foundationpose_perception_pipeline.config import parse_cuda_device_id
-from foundationpose_perception_pipeline.inference.cad_seg.amg import generate_scene_proposals
+from foundationpose_perception_pipeline.inference.cad_seg.amg import (
+    DEFAULT_CONSENSUS_MIN_HITS,
+    generate_scene_proposals,
+)
 from foundationpose_perception_pipeline.inference.cad_seg.scoring import (
     score_proposals_for_cad,
     score_single_mask_for_cad,
@@ -101,6 +104,7 @@ class CadGuidedTrtProcessor:
         top_k: int = DEFAULT_TOP_K,
         pred_iou_thresh: float = DEFAULT_PRED_IOU_THRESH,
         stability_thresh: float = DEFAULT_STABILITY_THRESH,
+        consensus_min_hits: int = DEFAULT_CONSENSUS_MIN_HITS,
         min_depth_m: float | None = None,
         max_depth_m: float | None = None,
         template_cache_dir: Path | str | None = _UNSET,
@@ -124,6 +128,8 @@ class CadGuidedTrtProcessor:
             raise ValueError(f"pred_iou_thresh must be in [0, 1], got {pred_iou_thresh}")
         if not (0.0 <= stability_thresh <= 1.0):
             raise ValueError(f"stability_thresh must be in [0, 1], got {stability_thresh}")
+        if consensus_min_hits < 0:
+            raise ValueError(f"consensus_min_hits must be >= 0, got {consensus_min_hits}")
         try:
             self.device_id = parse_cuda_device_id(device)
         except ValueError as exc:
@@ -138,6 +144,7 @@ class CadGuidedTrtProcessor:
         self.top_k = int(top_k)
         self.pred_iou_thresh = float(pred_iou_thresh)
         self.stability_thresh = float(stability_thresh)
+        self.consensus_min_hits = int(consensus_min_hits)
         self.min_depth_m = None if min_depth_m is None else float(min_depth_m)
         self.max_depth_m = None if max_depth_m is None else float(max_depth_m)
 
@@ -307,6 +314,7 @@ class CadGuidedTrtProcessor:
             max_depth_m=self.max_depth_m,
             pred_iou_thresh=self.pred_iou_thresh,
             stability_thresh=self.stability_thresh,
+            consensus_min_hits=getattr(self, "consensus_min_hits", DEFAULT_CONSENSUS_MIN_HITS),
         )
 
         state["original_height"] = height
@@ -327,6 +335,7 @@ class CadGuidedTrtProcessor:
         state: dict[str, Any],
         *,
         vertex_colors: np.ndarray | None = None,
+        mesh_path: Path | str | None = None,
     ) -> dict[str, Any]:
         """Match cached scene proposals against a target CAD mesh's DINOv2 template bank."""
         if "scene_proposals" not in state or "rgb" not in state:
@@ -344,6 +353,7 @@ class CadGuidedTrtProcessor:
             vertices_mm,
             faces,
             vertex_colors=vertex_colors,
+            mesh_path=mesh_path,
             descriptor_id=self._descriptor_id,
             precision=self.precision,
         )
@@ -357,6 +367,7 @@ class CadGuidedTrtProcessor:
                 self._encode_crops,
                 cache_dir=self.template_cache_dir,
                 vertex_colors=vertex_colors,
+                mesh_path=mesh_path,
                 descriptor_id=self._descriptor_id,
                 precision=self.precision,
             )
